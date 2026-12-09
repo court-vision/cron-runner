@@ -73,10 +73,11 @@ func TestListenerAgainstPostgres(t *testing.T) {
 	if len(calls[0]) != 1 || calls[0][0] != 1 || len(calls[1]) != 1 || calls[1][0] != 2 {
 		t.Fatalf("calls = %v, want [[1] [2]]", calls)
 	}
-	left, err := store.Unhandled(ctx, "daily-rankings", []string{"post_game.finished"}, CatchUp, Batch)
-	if err != nil || len(left) != 0 {
-		t.Fatalf("unhandled after the calls = %v (%v)", left, err)
-	}
+	// The dispatcher marks a call's events handled after the call returns.
+	waitFor(t, func() bool {
+		left, err := store.Unhandled(ctx, "daily-rankings", []string{"post_game.finished"}, CatchUp, Batch)
+		return err == nil && len(left) == 0
+	}, "both events handled")
 	// What the endpoint was sent: the trigger's keys
 	var keys []byte
 	if err := db.QueryRow(ctx, "SELECT keys FROM ops.events WHERE id = 2").Scan(&keys); err != nil {

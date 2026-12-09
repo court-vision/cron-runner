@@ -69,10 +69,11 @@ func (m *memStore) Prune(context.Context, time.Duration) (int64, error) { return
 
 // fakeRunner records each call's event ids per job.
 type fakeRunner struct {
-	mu    sync.Mutex
-	calls map[string][][]int64
-	fail  map[string]bool
-	hold  chan struct{} // when set, each call waits on it
+	mu      sync.Mutex
+	calls   map[string][][]int64
+	fail    map[string]bool
+	hold    chan struct{} // when set, each call waits on it
+	started chan struct{} // when set, each call says so before waiting on hold
 }
 
 func newFakeRunner() *fakeRunner {
@@ -80,6 +81,9 @@ func newFakeRunner() *fakeRunner {
 }
 
 func (f *fakeRunner) RunEvents(job string, events []task.Event) error {
+	if f.started != nil {
+		f.started <- struct{}{}
+	}
 	if f.hold != nil {
 		<-f.hold
 	}
@@ -199,16 +203,18 @@ func TestAnEventDuringARunIsSentAfterIt(t *testing.T) {
 	d := newTestDispatcher(store, runner, map[string][]string{"engine": {"verdicts.changed"}})
 	ctx := context.Background()
 
+	runner.started = make(chan struct{}, 2)
+
 	store.add("verdicts.changed")
 	d.Notified(ctx, "verdicts.changed")
-	time.Sleep(60 * time.Millisecond) // the first call is now waiting on hold
+	signal(t, runner.started, "the first call") // its batch is fixed: event 1 alone
 
 	store.add("verdicts.changed")
 	d.Notified(ctx, "verdicts.changed")
 	time.Sleep(60 * time.Millisecond) // its flush finds the first still going
 
-	runner.hold <- struct{}{} // first call returns
-	runner.hold <- struct{}{} // the second call (event 2)
+	release(t, runner.hold, "the first call")
+	release(t, runner.hold, "the second call (event 2)")
 	d.Wait()
 
 	calls := runner.callsOf("engine")
@@ -230,5 +236,56 @@ func TestOldEventsAreNotSent(t *testing.T) {
 	d.FlushAll(context.Background())
 	if calls := runner.callsOf("daily-rankings"); len(calls) != 0 {
 		t.Errorf("a day-old event was sent: %v", calls)
+	}
+}
+
+// signal waits for one value on ch, or fails the test after a few seconds.
+func signal(t *testing.T, ch chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// release lets one held call return, or fails the test if none is waiting.
+func release(t *testing.T, hold chan struct{}, what string) {
+	t.Helper()
+	select {
+	case hold <- struct{}{}:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("nothing waiting to release: %s", what)
+	}
+}
+
+// The listener's Run returns only once a backstop flush it started has ended,
+// so shutdown gives a run that is going its drain window.
+func TestRunWaitsForABackstopFlush(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	runner.hold = make(chan struct{})
+	runner.started = make(chan struct{}, 1)
+	d := newTestDispatcher(store, runner, map[string][]string{"engine": {"verdict.changed"}})
+	store.add("verdict.changed")
+
+	l := NewListener("postgres://nobody@127.0.0.1:1/none?connect_timeout=1", d, store, zerolog.New(io.Discard))
+	l.backstop = 20 * time.Millisecond
+	l.retryWait = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { l.Run(ctx); close(done) }()
+
+	signal(t, runner.started, "the backstop's call")
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("Run returned while the backstop's call was still going")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release(t, runner.hold, "the backstop's call")
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after the call ended")
 	}
 }

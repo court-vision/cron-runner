@@ -142,9 +142,12 @@ func (s *Scheduler) Register(def JobDef) error {
 		return nil
 	}
 
-	opts := []gocron.JobOption{
-		gocron.WithName(def.Name),
-		gocron.WithEventListeners(
+	opts := []gocron.JobOption{gocron.WithName(def.Name)}
+	if state.sem == nil {
+		// A clock-only job: gocron reports its start and end. A job that also
+		// takes events records its clock runs inside the slot it shares with its
+		// event runs (below), so neither overwrites the other's status.
+		opts = append(opts, gocron.WithEventListeners(
 			gocron.BeforeJobRuns(func(jobID uuid.UUID, jobName string) {
 				s.begin(jobName)
 			}),
@@ -154,7 +157,7 @@ func (s *Scheduler) Register(def JobDef) error {
 			gocron.AfterJobRunsWithError(func(jobID uuid.UUID, jobName string, err error) {
 				s.end(jobName, TriggerClock, err)
 			}),
-		),
+		))
 	}
 
 	if def.Singleton {
@@ -175,16 +178,25 @@ func (s *Scheduler) Register(def JobDef) error {
 				runCtx, cancel = context.WithTimeout(s.ctx, jobDef.Timeout)
 				defer cancel()
 			}
-			if state.sem != nil {
-				// An event run of this job is going: wait for it, inside this tick's timeout.
-				select {
-				case state.sem <- struct{}{}:
-					defer func() { <-state.sem }()
-				case <-runCtx.Done():
-					return fmt.Errorf("waited for an event run: %w", runCtx.Err())
-				}
+			if state.sem == nil {
+				return jobDef.Task.Run(runCtx)
 			}
-			return jobDef.Task.Run(runCtx)
+			// The job also takes events: wait for an event run of it that is
+			// going, inside this tick's timeout, and record the run in the slot.
+			start := time.Now()
+			select {
+			case state.sem <- struct{}{}:
+			case <-runCtx.Done():
+				err := fmt.Errorf("waited for an event run: %w", runCtx.Err())
+				s.finish(jobDef.Name, TriggerClock, start, err)
+				return err
+			}
+			defer func() { <-state.sem }()
+			start = time.Now()
+			s.markRunning(jobDef.Name, TriggerClock)
+			err := jobDef.Task.Run(runCtx)
+			s.finish(jobDef.Name, TriggerClock, start, err)
+			return err
 		}),
 		opts...,
 	)
@@ -229,9 +241,10 @@ func (s *Scheduler) markRunning(jobName, trigger string) {
 	s.log.Info().Str("job", jobName).Str("trigger", trigger).Msg("job_started")
 }
 
-// finish records a run that started at startTime. Clock runs keep their start in
-// s.running (gocron reports start and end separately); event runs hold theirs, so
-// a clock tick waiting behind an event run keeps its own start.
+// finish records a run that started at startTime. Clock runs of clock-only jobs
+// keep their start in s.running (gocron reports start and end separately); runs
+// of a job that takes events, clock or event, hold theirs and are recorded inside
+// the job's slot, so one never overwrites the status of another still going.
 func (s *Scheduler) finish(jobName, trigger string, startTime time.Time, err error) {
 	now := time.Now()
 	s.mu.Lock()

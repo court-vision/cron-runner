@@ -209,7 +209,19 @@ func (d *Dispatcher) flushOnce(ctx context.Context, job string) {
 	log.Warn().Int("rounds", maxRounds).Msg("events_flush_capped")
 }
 
-// Wait blocks until the join timers set so far have fired and their flushes ended.
+// Go runs f beside the caller and Wait joins it: a flush the listener starts
+// (the catch-up at connect). Call it from the goroutine that later calls Wait,
+// or one that ends before it.
+func (d *Dispatcher) Go(f func()) {
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		f()
+	}()
+}
+
+// Wait blocks until the join timers set so far have fired and their flushes
+// ended, and every flush started with Go has ended.
 func (d *Dispatcher) Wait() {
 	d.wg.Wait()
 }

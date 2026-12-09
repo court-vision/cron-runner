@@ -71,9 +71,15 @@ func (l *Listener) Status() Status {
 
 // Run listens until ctx is cancelled: it reconnects after a lost connection
 // and catches every event job up each time it connects. The backstop tick runs
-// beside it, connected or not.
+// beside it, connected or not. It returns once every flush it started (catch-up,
+// backstop, join timers) has ended, so a run cut short by shutdown still gets
+// the drain window to finish.
 func (l *Listener) Run(ctx context.Context) {
-	go l.runBackstop(ctx)
+	backstopDone := make(chan struct{})
+	go func() {
+		defer close(backstopDone)
+		l.runBackstop(ctx)
+	}()
 	for ctx.Err() == nil {
 		err := l.listen(ctx)
 		if ctx.Err() != nil {
@@ -86,6 +92,7 @@ func (l *Listener) Run(ctx context.Context) {
 		case <-time.After(l.retryWait):
 		}
 	}
+	<-backstopDone
 	l.d.Wait()
 	l.log.Info().Msg("events_listener_stopped")
 }
@@ -105,7 +112,7 @@ func (l *Listener) listen(ctx context.Context) error {
 
 	// Catch up on what was written while nobody listened. Notifies that arrive
 	// meanwhile wait in the connection until the loop below reads them.
-	go l.d.FlushAll(ctx)
+	l.d.Go(func() { l.d.FlushAll(ctx) })
 
 	for {
 		n, err := conn.WaitForNotification(ctx)

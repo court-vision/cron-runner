@@ -112,3 +112,50 @@ func TestEventRunsOfAJobDoNotOverlap(t *testing.T) {
 		t.Errorf("event-only status = %+v", st)
 	}
 }
+
+// A clock tick of a job that also takes events waits behind an event run, and
+// the status follows the run that is going: once the event run ends and the
+// tick's run starts, the job shows running, not the event run's success.
+func TestAClockTickBehindAnEventRunShowsItsOwnRun(t *testing.T) {
+	s := New(zerolog.New(io.Discard))
+	rt := &recordTask{block: make(chan struct{})}
+	def := JobDef{Name: "build", Schedule: "* * * * * *", WithSeconds: true, Singleton: true,
+		On: []string{"post_game.finished"}, Task: rt}
+	if err := s.Register(def); err != nil {
+		t.Fatal(err)
+	}
+	status := func() JobStatus { return s.Statuses()[0] }
+	runs := func() int { rt.mu.Lock(); defer rt.mu.Unlock(); return len(rt.runs) }
+	wait := func(ok func() bool, what string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	eventDone := make(chan error, 1)
+	go func() { eventDone <- s.RunEvents("build", []task.Event{{ID: 1}}) }()
+	wait(func() bool { return runs() == 1 }, "the event run")
+	s.Start()
+	defer func() { _ = s.Shutdown(context.Background()) }()
+	time.Sleep(1200 * time.Millisecond) // a tick has fired and waits for the slot
+
+	rt.block <- struct{}{} // the event run ends
+	if err := <-eventDone; err != nil {
+		t.Fatal(err)
+	}
+	wait(func() bool { return runs() == 2 }, "the clock run")
+	if st := status(); st.LastResult != "running" {
+		t.Errorf("while the clock run goes, last_result = %q, want running", st.LastResult)
+	}
+	rt.block <- struct{}{} // the clock run ends
+	wait(func() bool { return status().LastResult == "success" && status().RunCount == 2 }, "the clock run recorded")
+	if got := status().RecentRuns; len(got) != 2 || got[0].Trigger != TriggerEvent || got[1].Trigger != TriggerClock {
+		t.Errorf("recent runs = %+v, want an event run then a clock run", got)
+	}
+	close(rt.block) // later ticks run straight through
+}
