@@ -183,16 +183,18 @@ func (s *Scheduler) Register(def JobDef) error {
 			}
 			// The job also takes events: wait for an event run of it that is
 			// going, inside this tick's timeout, and record the run in the slot.
-			start := time.Now()
 			select {
 			case state.sem <- struct{}{}:
 			case <-runCtx.Done():
+				// The event run held the job past this tick's timeout (or the
+				// scheduler is stopping): the tick is skipped, as a singleton tick
+				// is, and the status stays the event run's, which is still going.
 				err := fmt.Errorf("waited for an event run: %w", runCtx.Err())
-				s.finish(jobDef.Name, TriggerClock, start, err)
+				s.log.Warn().Str("job", jobDef.Name).Err(err).Msg("job_tick_skipped")
 				return err
 			}
 			defer func() { <-state.sem }()
-			start = time.Now()
+			start := time.Now()
 			s.markRunning(jobDef.Name, TriggerClock)
 			err := jobDef.Task.Run(runCtx)
 			s.finish(jobDef.Name, TriggerClock, start, err)

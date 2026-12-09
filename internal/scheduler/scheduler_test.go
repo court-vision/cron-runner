@@ -159,3 +159,42 @@ func TestAClockTickBehindAnEventRunShowsItsOwnRun(t *testing.T) {
 	}
 	close(rt.block) // later ticks run straight through
 }
+
+// A clock tick that gives up waiting behind an event run is skipped: the
+// status stays the event run's, which is still going.
+func TestASkippedTickLeavesTheEventRunsStatus(t *testing.T) {
+	s := New(zerolog.New(io.Discard))
+	rt := &recordTask{block: make(chan struct{})}
+	def := JobDef{Name: "build", Schedule: "* * * * * *", WithSeconds: true, Singleton: true,
+		Timeout: 200 * time.Millisecond, On: []string{"post_game.finished"}, Task: rt}
+	if err := s.Register(def); err != nil {
+		t.Fatal(err)
+	}
+	eventDone := make(chan error, 1)
+	go func() { eventDone <- s.RunEvents("build", []task.Event{{ID: 1}}) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rt.mu.Lock()
+		n := len(rt.runs)
+		rt.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the event run")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.Start()
+	defer func() { _ = s.Shutdown(context.Background()) }()
+	time.Sleep(1500 * time.Millisecond) // a tick fired, waited 200 ms and gave up
+
+	st := s.Statuses()[0]
+	if st.LastResult != "running" || st.RunCount != 0 {
+		t.Errorf("while the event run goes: last_result = %q, runs = %d; want running and 0", st.LastResult, st.RunCount)
+	}
+	close(rt.block) // the event run ends; later ticks run straight through
+	if err := <-eventDone; err != nil {
+		t.Fatal(err)
+	}
+}
