@@ -46,8 +46,19 @@ func (t *TriggerTask) Run(ctx context.Context) error {
 	cid := uuid.NewString()
 	log := t.Log.With().Str("correlation_id", cid).Logger()
 
+	// An event run sends the events that started it; a clock run sends no body.
+	var body []byte
+	if events := EventsFrom(ctx); len(events) > 0 {
+		b, err := EventBody(events)
+		if err != nil {
+			return fmt.Errorf("encode events: %w", err)
+		}
+		body = b
+		log = log.With().Int("events", len(events)).Int64("first_event", events[0].ID).Logger()
+	}
+
 	triggeredAt := time.Now()
-	result := t.Client.TriggerEndpoint(ctx, t.Endpoint, cid)
+	result := t.Client.PostEndpoint(ctx, t.Endpoint, cid, body)
 	if t.CheckStatus && result.Success {
 		if err := pipeline.ReportedError(result.ResponseBody); err != nil {
 			result.Success, result.Error = false, err

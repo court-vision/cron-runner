@@ -1,11 +1,13 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"cron-runner/internal/config"
@@ -61,6 +63,19 @@ func (c *Client) WithRequestTimeout(d time.Duration) *Client {
 	cp.httpClient = &http.Client{Timeout: d}
 	return &cp
 }
+
+// WithTarget returns a copy of the client that sends to another service
+// (baseURL, with token as its bearer): the features service for the engine's
+// reruns. Timeouts, retries and logging are the same.
+func (c *Client) WithTarget(baseURL, token string) *Client {
+	cp := *c
+	cp.baseURL = strings.TrimRight(baseURL, "/")
+	cp.authToken = token
+	return &cp
+}
+
+// BaseURL is the service this client sends to.
+func (c *Client) BaseURL() string { return c.baseURL }
 
 // RequestTimeout is how long each request may run.
 func (c *Client) RequestTimeout() time.Duration { return c.httpClient.Timeout }
@@ -160,6 +175,13 @@ func truncateForLog(body string, maxLen int) string {
 // log line of this call, retries included, so the request can be found in the
 // data-platform's http_request logs.
 func (c *Client) TriggerEndpoint(ctx context.Context, endpoint, correlationID string) TriggerResult {
+	return c.PostEndpoint(ctx, endpoint, correlationID, nil)
+}
+
+// PostEndpoint is TriggerEndpoint with a JSON request body (nil = none, as
+// TriggerEndpoint sends): an event run sends the events that started it. The
+// body is sent again on each retry.
+func (c *Client) PostEndpoint(ctx context.Context, endpoint, correlationID string, body []byte) TriggerResult {
 	startTime := time.Now()
 	url := c.baseURL + endpoint
 
@@ -170,9 +192,14 @@ func (c *Client) TriggerEndpoint(ctx context.Context, endpoint, correlationID st
 
 	log.Info().
 		Str("url", url).
+		Int("body_bytes", len(body)).
 		Msg("triggering endpoint")
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, reader)
 	if err != nil {
 		return TriggerResult{
 			Duration: time.Since(startTime),

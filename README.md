@@ -16,6 +16,8 @@ A small, always-on Go service that triggers [Court Vision](https://github.com/co
  └───────────────────────────────────────────────┘
 ```
 
+It also listens to Postgres for **events**, writes to our own tables that some job reacts to (see **Events**), and starts those jobs the same way. Polls of outside sources stay on clocks here; no other service polls our own data.
+
 The cron-runner is intentionally dumb: it knows *when to ask*, never *whether to run*. Whether there are games today, when tip-off is, whether every game is final, whether ESPN has updated yet — all of that lives in the data-platform endpoints, which return immediately when there is nothing to do (the **self-gating pattern** below). That is why every job below fires far more often, and over a wider window, than it strictly needs to.
 
 ## Tech stack
@@ -33,9 +35,10 @@ cron-runner/
 ├── internal/
 │   ├── config/config.go       # Env var loading and validation (global settings only)
 │   ├── jobs/registry.go       # THE job table — one JobDef per scheduled job
-│   ├── scheduler/scheduler.go # gocron wrapper: UTC, singleton mode, per-job timeout, run history
+│   ├── scheduler/scheduler.go # gocron wrapper: UTC, singleton mode, per-job timeout, run history, event runs (RunEvents)
+│   ├── events/                # The events listener: LISTEN cv_events, ops.events reads, catch-up, 10-min backstop
 │   ├── task/                  # Task interface + TriggerTask (fire-and-forget POST) and PollTask (start job, poll to completion)
-│   ├── pipeline/client.go     # HTTP client: TriggerEndpoint, FetchEndpoint, TriggerAll (+ retries)
+│   ├── pipeline/client.go     # HTTP client: TriggerEndpoint, PostEndpoint, FetchEndpoint, TriggerAll (+ retries)
 │   ├── retry/retry.go         # Exponential backoff with Retry-After support
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
@@ -61,16 +64,41 @@ All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA ga
 | `availability` | `*/2 * * * *` | every even minute, all day | `/v1/internal/pipelines/availability` | No-op (one `nba.games` read) unless a source is due: ESPN's injury list every 10 min and every tick in the 90 min before a tip, ESPN fantasy every 15 min on a game day from 11 AM ET (hourly otherwise), each game's box score in the 35 min before its tip. Writes only what changed to `nba.availability_reports` and the verdicts in `nba.player_availability`. Its slots assume even minutes. |
 | `dime-checkins` | `*/15 * * * *` | every quarter hour, all day | `/v1/internal/pipelines/dime-checkins` | No-op (one `EXISTS` query on `usr.autopilot`) unless a team has Dime's check-ins switched on; then asks the backend to start what is due: the morning check-in from 09:00 ET (the weekly one on a matchup's first day), pre-lock from 45 min before the first tip, the night follow-up from 06:00 ET. In shadow: nothing is sent to ESPN. The turns run on in the backend, so the call answers at once. |
 | `news` | `*/5 * * * *` | every 5 minutes, all day | `/v1/internal/pipelines/news` | The news feed: ESPN's injury notes, Rotowire's newest items and a third of the ESPN per-player watch set (tracked rosters plus the most-rostered others) every tick, RealGM one tick in three, into `nba.news_items` with the players and teams each is about. New items about players go to the backend for Dime's event check-ins. The data-platform counts ticks in 5-minute slots. |
-| `daily-rankings` | `0 10-16 * * *` | hourly, 6:00 AM–noon EDT (5:00–11:00 AM EST) | `/v1/internal/pipelines/daily-rankings` | Stores Court Vision's two standard boards and ESPN's ranks for the day in `nba.daily_rankings`, once. No-op outside the regular season and (one query) once the day is stored. A tick before last night's box scores have landed answers that it is waiting and the next hour retries; from 10 AM ET it stores what there is. |
+| `daily-rankings` | event `post_game.finished`, plus `0 10,15 * * *` | when a post-game batch finishes; fallbacks 6:00 AM and 11:00 AM EDT (5:00 and 10:00 AM EST) | `/v1/internal/pipelines/daily-rankings` | Stores Court Vision's two standard boards and ESPN's ranks for the day in `nba.daily_rankings`, once. No-op outside the regular season and (one query) once the day is stored. Runs when last night's box scores are in (the post-game batch's event); the clock ticks cover a missed event or one that came before the backend's day turned at 3 AM ET, and from 10 AM ET it stores what there is. |
+| `engine-rerun` | events only (the six kinds in **Events**) | when a table the pricing engine reads changes | features service `/v1/rerun` | The pricing engine builds its state again from the tables (about 150 ms for the league) and answers once the new state is published, or `200` with `skipped` when it has no database. The one job that calls the **features** service (`FEATURES_SERVER_ENDPOINT`, `FEATURES_TOKEN`); registered only when that address is set. No clock: the engine has no poll of its own, and the listener's backstop covers a missed notify. |
 | `dime-asks` | `* * * * *` | every minute, all day | `/v1/internal/pipelines/dime-asks` | No-op (one `EXISTS` query on `usr.ai_asks`) unless a user's ask to Dime is due, or an ask's check-in was left running by a process that died; then asks the backend to start each due ask, once, as a check-in of its own: one Dime turn on the check-ins budget. An ask is saved to the minute, so it starts in its minute. The turns run on in the backend, so the call answers at once. |
 
 Job-level settings that apply to all of the above:
 
 - **Singleton** — every job runs in `LimitModeReschedule`: if the previous run is still in flight, the new tick is skipped.
-- **Timeout** — every trigger job except `live-stats` cancels its request context after 5 minutes (`scheduled-pickups`, `availability`, `dime-checkins` and `dime-asks` after 2, `news` after 4). The batch endpoints return immediately and do their work in the background, so this only bites if the data-platform is hung; `scheduled-pickups`, `availability` and `news` answer when their pipeline finishes. `news` is the one whose requests may run past `REQUEST_TIMEOUT`: each may take its whole 4 minutes, so a slow tick isn't cancelled and retried while the first still runs, and a tick whose pipeline answered 200 with status `error` is reported as failed.
+- **Timeout** — every trigger job except `live-stats` cancels its request context after 5 minutes (`scheduled-pickups`, `availability`, `dime-checkins`, `dime-asks` and `engine-rerun` after 2, `news` after 4). The batch endpoints return immediately and do their work in the background, so this only bites if the data-platform is hung; `scheduled-pickups`, `availability` and `news` answer when their pipeline finishes. `news` is the one whose requests may run past `REQUEST_TIMEOUT`: each may take its whole 4 minutes, so a slow tick isn't cancelled and retried while the first still runs, and a tick whose pipeline answered 200 with status `error` is reported as failed.
 - **Reporting** — after every run, `TriggerTask` POSTs a `RunReport` (`job_name`, timings, HTTP status, attempts, error, response snippet) to `/v1/internal/cron/job-runs`. The `job_name` is the registry name, which is what the data-platform dashboard keys on.
 
 All of this lives in one file: [`internal/jobs/registry.go`](internal/jobs/registry.go). The table above is asserted by `internal/jobs/registry_test.go`, so a schedule edit has to be made in both places.
+
+## Events
+
+A job can also be started by **events**: writes to our own tables, as opposed to outside sources, which we can only poll on a clock. A job lists the event kinds it takes in `On`; it may keep a `Schedule` too (as fallbacks) or have none.
+
+- **The write.** A trigger on the table (a backend migration; `ops.events` and the first trigger are migration 0066) adds a row to `ops.events` (`kind`, `keys` such as `dates`, `players`, `teams`, `at`) and calls `pg_notify('cv_events', '{"id":…,"kind":…}')` in the same transaction, once per statement. Writers change nothing.
+- **The listener** ([`internal/events`](internal/events)) holds one `LISTEN cv_events` connection. A notify of a kind some job takes starts that job about 2 s later, so a burst of writes is one call. The call is the job's usual `POST`, with the events in the body: `{"trigger":"event","events":[{"id","kind","keys","at"}]}`. Endpoints stay self-gating and may ignore the body.
+- **Handled, per job.** A run that succeeds records its events in `ops.events_handled` for that job; one event can feed several jobs. What a job is sent is always read from the table (its kinds, not yet handled by it, under 24 h old), so nothing depends on a notify arriving: every event job is caught up at connect (startup, reconnect) and on a 10-minute backstop tick, which also resends the events of a failed run. Events past 14 days are deleted once a day.
+- **One run at a time.** An event run and a clock tick of the same job never overlap: the later one waits.
+- **Off without `DATABASE_URL`.** The listener needs Postgres; without it, jobs that also have a clock run on it alone.
+
+| Event kind | Written when | Jobs |
+|---|---|---|
+| `post_game.finished` | a dispatched post-game batch's row in `nba.pipeline_batches` gets `completed_at` (keys: `dates`, `batches`) | `daily-rankings`, `engine-rerun` |
+| `pre_game.finished` | the same for a pre-game batch | — |
+| `verdict.changed` | `nba.player_availability`: a date's first verdict that differs from the player's previous game (else `available`), or a verdict or expected return that moves; reason or detail alone is not one (keys: `players`, `dates`) | `engine-rerun` |
+| `note.changed` | `nba.projection_adjustments`: a note written, replaced or retired (keys: `players`) | `engine-rerun` |
+| `schedule.changed` | `nba.games`: a game added, removed, or moved (date, teams, tip time); scores and status are not (keys: `dates`, `teams`, `games`) | `engine-rerun` |
+| `player_team.changed` | `nba.player_profiles`: a player's team set or changed (keys: `players`, `teams`, both sides) | `engine-rerun` |
+| `projections.stored` | `nba.player_projections`: a snapshot stored, any source (keys: `sources`, `dates`, `runs`) | `engine-rerun` |
+
+Keys are sorted arrays of what the write touched. The same kind and keys from several statements of one transaction (a snapshot stored in batches) is one event.
+
+`GET /status` shows each job's `on` list, `trigger` (`clock` or `event`) on each recent run, and the listener's state under `events`. This is step 1 of the "One trigger runner: cron-runner" plan.
 
 ## Self-gating pattern
 
@@ -103,6 +131,9 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 |---|---|---|---|
 | `BACKEND_URL` | yes | `https://data.courtvision.dev` | Origin of the **data-platform** (not the backend API). Every job POSTs to `$BACKEND_URL/v1/internal/pipelines/*` and reports to `$BACKEND_URL/v1/internal/cron/job-runs`. |
 | `PIPELINE_API_TOKEN` | yes | — | Bearer token sent on every request (`Authorization: Bearer <token>`). |
+| `DATABASE_URL` | no | — | Postgres, for the events listener (`LISTEN cv_events`, `ops.events`). On Railway a reference to the Postgres service's private URL. Unset: no events, clocks only. |
+| `FEATURES_SERVER_ENDPOINT` | no | — | Origin of the **features** service (the pricing engine), for `engine-rerun`. The backend's variable of the same name. Unset: that job is not registered. |
+| `FEATURES_TOKEN` | no | — | Bearer token for the features service; the backend's variable of the same name. |
 | `MAX_RETRIES` | no | `3` | Retries per trigger on network errors, `429`, and `5xx`. |
 | `INITIAL_BACKOFF` | no | `2s` | First retry delay. |
 | `MAX_BACKOFF` | no | `30s` | Ceiling for exponential backoff. |
@@ -150,7 +181,16 @@ Scheduler uptime plus the runtime state of every registered job — `next_run` f
       "last_duration": "212ms",
       "run_count": 1234,
       "recent_runs": [
-        { "triggered_at": "2026-11-01T02:15:30.2Z", "duration_ms": 212, "result": "success" }
+        { "triggered_at": "2026-11-01T02:15:30.2Z", "duration_ms": 212, "result": "success", "trigger": "clock" }
+      ]
+    },
+    {
+      "name": "daily-rankings",
+      "schedule": "0 10,15 * * *",
+      "on": ["post_game.finished"],
+      "last_result": "success",
+      "recent_runs": [
+        { "triggered_at": "2026-11-01T08:52:03Z", "duration_ms": 41210, "result": "success", "trigger": "event" }
       ]
     },
     {
@@ -160,11 +200,18 @@ Scheduler uptime plus the runtime state of every registered job — `next_run` f
       "next_run": "2026-11-01T02:30:00Z",
       "run_count": 0
     }
-  ]
+  ],
+  "events": {
+    "connected": true,
+    "since": "2026-11-01T00:00:04Z",
+    "last_notify": "2026-11-01T08:52:01Z",
+    "notifies": 412,
+    "jobs": ["daily-rankings", "engine-rerun"]
+  }
 }
 ```
 
-`last_result` is one of `never`, `running`, `success`, `failure`; `last_error` is present only after a failure.
+`events` is `{"connected": false, "off": "no DATABASE_URL"}` when the listener is off. `last_result` is one of `never`, `running`, `success`, `failure`; `last_error` is present only after a failure.
 
 ## Retry behavior
 
@@ -205,6 +252,8 @@ For a manual look, `GET /health` says which commit is running and `GET /status` 
 
    `trigger(name, endpoint)` builds a `TriggerTask` that POSTs `$BACKEND_URL` + endpoint (query strings are preserved) and reports the run under `name`. For anything other than a fire-and-forget POST, implement `task.Task` (`Name()` + `Run(ctx) error`) and pass that instead.
 
+   A job started by writes to our own tables takes `On: []string{"<kind>"}` (with or without a `Schedule`); its kind needs a trigger in a backend migration, and a row in `eventJobs` in the registry test and in the **Events** table above.
+
 2. Add a row to the `expected` table in `internal/jobs/registry_test.go`, and ideally a window-edge case in `TestScheduleNextFire`. `go test ./...` then proves the expression parses under gocron with the right seconds flag.
 
 3. Add a row to the **Jobs** table above, and make sure the data-platform endpoint self-gates — the scheduler will call it whether or not there is work.
@@ -217,11 +266,11 @@ Nothing else changes: `main.go` registers whatever the registry returns, and `/s
 
 One service, built from `Dockerfile`, always on (this is **not** a Railway cron-schedule service — the process schedules itself).
 
-- Variables: `BACKEND_URL` (the data-platform's public origin), `PIPELINE_API_TOKEN` (must match the data-platform's), optionally `LOG_LEVEL`.
+- Variables: `BACKEND_URL` (the data-platform's public origin), `PIPELINE_API_TOKEN` (must match the data-platform's), `DATABASE_URL` (`${{Postgres.DATABASE_URL}}`, the private URL, for events), `FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN` (references to the backend's variables of those names), optionally `LOG_LEVEL`.
 - Health check: `GET /health` on Railway's `PORT` (the service falls back to it when `HTTP_PORT` is unset). Always `200` while the process runs, so a failing check means the process is down, not degraded.
 - Alerts: none from this service — see **Alerting**. Configure the project webhook for crashed/failed deploys.
 - Restart policy: always. On `SIGTERM` the scheduler stops accepting ticks, in-flight runs get `DRAIN_TIMEOUT` to finish, then the HTTP server closes.
-- A redeploy mid-window is safe: any tick lost during the restart is covered by the next one, and the endpoints dedup on their side.
+- A redeploy mid-window is safe: any tick lost during the restart is covered by the next one, and the endpoints dedup on their side. Events written during the restart are sent when the listener reconnects.
 
 ## Logging
 

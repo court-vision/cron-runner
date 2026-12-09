@@ -26,6 +26,14 @@ import (
 // nothing to do. Firing a job outside its useful window, or all summer, is
 // harmless. The cron-runner never decides whether to run — only when to ask.
 //
+// A job is started by its clock (Schedule), by events (On), or both. An event
+// is a write to our own tables: a trigger adds a row to ops.events and
+// notifies cron-runner, which sends the job the events it has not handled, in
+// the request body ({"trigger":"event","events":[...]}), a couple of seconds
+// after the first notify. Polls of outside sources stay clocks; nothing in
+// another service polls our own data. See internal/events and the "One trigger
+// runner: cron-runner" plan.
+//
 //	pre-game       Injury status, breakout detection, lineup alerts. The endpoint
 //	               opens 150 min before the first tip of the NBA date. Every
 //	               15 min 13:00–01:45 UTC (9 AM–9:45 PM EDT / 8 AM–8:45 PM EST),
@@ -82,13 +90,25 @@ import (
 //	               game left, nba.player_projections source cv_live), then
 //	               Court Vision's two standard boards built on it and ESPN's
 //	               ranks, stored once a morning in nba.daily_rankings. One
-//	               endpoint runs both, in that order. Hourly 10:00–16:00 UTC
-//	               (6 AM–noon EDT / 5–11 AM EST). The endpoint skips outside the
-//	               regular season and once the day is stored, so a normal morning
-//	               is one run and six one-query skips. The later ticks are the
-//	               retries: a tick before last night's box scores have landed
-//	               answers that it is waiting, and from 10 AM ET the endpoint
-//	               stores what there is, so keep the window open past 15:00 UTC.
+//	               endpoint runs both, in that order. Runs when a post-game
+//	               batch finishes (event post_game.finished: last night's box
+//	               scores are in), plus two clock ticks as fallbacks: 10:00 UTC
+//	               (5 AM EST / 6 AM EDT), for a morning whose event was missed or
+//	               came before the backend's day turned at 3 AM ET, and 15:00
+//	               UTC (10 AM EST / 11 AM EDT), when the endpoint stores what
+//	               there is. The endpoint skips outside the regular season and
+//	               once the day is stored, so a tick after the build is one
+//	               query. (Until 2026-12-09 it tried hourly 10:00–16:00 UTC.)
+//	engine-rerun   The pricing engine (features service) builds its state again
+//	               from the tables when what it reads changes: a verdict, a
+//	               note, the schedule, a player's team, a stored snapshot, or
+//	               last night's box scores (post_game.finished). Events only, no
+//	               clock: the engine has no poll of its own, and cron-runner's
+//	               backstop pass covers a missed notify. POST /v1/rerun on the
+//	               features service (FEATURES_SERVER_ENDPOINT, FEATURES_TOKEN);
+//	               the engine answers once its new state is published (about
+//	               150 ms for the league), or 200 skipped when it has no
+//	               database. Registered only when FEATURES_SERVER_ENDPOINT is set.
 //	dime-asks      What users asked Dime to do at a time ("at 6:30 tonight, check
 //	               whether he plays"): the endpoint asks the backend to start each
 //	               ask that is due, once, as a check-in of its own (one Dime turn
@@ -101,9 +121,23 @@ import (
 // schedule, so a tick never runs into the next.
 const newsTimeout = 4 * time.Minute
 
+// engineInputs are the event kinds the pricing engine reruns on: every write to
+// a table it reads (the triggers in backend migration 0066).
+var engineInputs = []string{
+	"post_game.finished",
+	"verdict.changed",
+	"note.changed",
+	"schedule.changed",
+	"player_team.changed",
+	"projections.stored",
+}
+
 // RegisterAll returns all scheduled job definitions.
 // To add a new job, append a JobDef here — no other changes needed.
-func RegisterAll(client *pipeline.Client, rep *reporter.Reporter, log zerolog.Logger) []scheduler.JobDef {
+//
+// client sends to the data-platform; features, when not nil, to the features
+// service (the pricing engine), whose job is left out without it.
+func RegisterAll(client, features *pipeline.Client, rep *reporter.Reporter, log zerolog.Logger) []scheduler.JobDef {
 	// trigger builds the fire-and-forget task shared by every job. name is both
 	// the log field and the job_name reported to /v1/internal/cron/job-runs.
 	trigger := func(name, endpoint string) *task.TriggerTask {
@@ -123,7 +157,7 @@ func RegisterAll(client *pipeline.Client, rep *reporter.Reporter, log zerolog.Lo
 	news.Client = client.WithRequestTimeout(newsTimeout)
 	news.CheckStatus = true
 
-	return []scheduler.JobDef{
+	defs := []scheduler.JobDef{
 		{
 			Name:      "pre-game",
 			Schedule:  "0/15 13-23,0-1 * * *",
@@ -196,7 +230,8 @@ func RegisterAll(client *pipeline.Client, rep *reporter.Reporter, log zerolog.Lo
 		},
 		{
 			Name:      "daily-rankings",
-			Schedule:  "0 10-16 * * *", // hourly 10:00–16:00 UTC = 6 AM–noon EDT / 5–11 AM EST; the endpoint skips once the day is stored
+			Schedule:  "0 10,15 * * *", // fallbacks: 10:00 UTC (5 AM EST / 6 AM EDT) and 15:00 UTC (10 AM EST / 11 AM EDT)
+			On:        []string{"post_game.finished"},
 			Singleton: true,
 			Timeout:   5 * time.Minute,
 			Task:      trigger("daily-rankings", "/v1/internal/pipelines/daily-rankings"),
@@ -209,4 +244,17 @@ func RegisterAll(client *pipeline.Client, rep *reporter.Reporter, log zerolog.Lo
 			Task:      trigger("dime-asks", "/v1/internal/pipelines/dime-asks"),
 		},
 	}
+
+	if features != nil {
+		rerun := trigger("engine-rerun", "/v1/rerun")
+		rerun.Client = features
+		defs = append(defs, scheduler.JobDef{
+			Name:      "engine-rerun",
+			On:        engineInputs,
+			Singleton: true,
+			Timeout:   2 * time.Minute,
+			Task:      rerun,
+		})
+	}
+	return defs
 }

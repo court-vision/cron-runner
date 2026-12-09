@@ -15,6 +15,17 @@ type Config struct {
 	BackendURL   string
 	PipelineAuth string
 
+	// DatabaseURL is Postgres, for the events listener (LISTEN cv_events and
+	// ops.events). Optional: without it cron-runner runs its clocks only, and
+	// jobs that also take events run on their clock ticks alone.
+	DatabaseURL string
+
+	// The features service (the pricing engine), for the engine-rerun event
+	// job. The same names the backend uses. Optional: without the URL the job is
+	// not registered and its events wait in ops.events (deleted after 14 days).
+	FeaturesURL   string
+	FeaturesToken string
+
 	// Retry settings (used by pipeline client for all requests)
 	MaxRetries     int
 	InitialBackoff time.Duration
@@ -46,6 +57,9 @@ func Load() (*Config, error) {
 	cfg := &Config{
 		BackendURL:          getEnvOrDefault("BACKEND_URL", "https://data.courtvision.dev"),
 		PipelineAuth:        os.Getenv("PIPELINE_API_TOKEN"),
+		DatabaseURL:         os.Getenv("DATABASE_URL"),
+		FeaturesURL:         os.Getenv("FEATURES_SERVER_ENDPOINT"),
+		FeaturesToken:       os.Getenv("FEATURES_TOKEN"),
 		MaxRetries:          getEnvIntOrDefault("MAX_RETRIES", 3),
 		InitialBackoff:      getEnvDurationOrDefault("INITIAL_BACKOFF", 2*time.Second),
 		MaxBackoff:          getEnvDurationOrDefault("MAX_BACKOFF", 30*time.Second),

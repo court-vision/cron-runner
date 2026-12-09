@@ -17,8 +17,14 @@ import (
 type Server struct {
 	httpServer *http.Server
 	sched      *scheduler.Scheduler
+	events     func() any // the events listener's state; nil when it is off
 	version    string
 	log        zerolog.Logger
+}
+
+// SetEvents adds the events listener's state to GET /status. Call before Start.
+func (s *Server) SetEvents(status func() any) {
+	s.events = status
 }
 
 func New(port string, sched *scheduler.Scheduler, log zerolog.Logger) *Server {
@@ -98,9 +104,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // Returns scheduler uptime and per-job last_run, next_run, last_result, run_count.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	body := map[string]any{
 		"scheduler": "running",
 		"uptime":    s.sched.Uptime(),
 		"jobs":      s.sched.Statuses(),
-	})
+		"events":    map[string]any{"connected": false, "off": "no DATABASE_URL"},
+	}
+	if s.events != nil {
+		body["events"] = s.events()
+	}
+	json.NewEncoder(w).Encode(body)
 }
