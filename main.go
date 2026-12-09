@@ -34,7 +34,15 @@ func main() {
 	rep := reporter.New(cfg.BackendURL, cfg.PipelineAuth, log)
 
 	sched := scheduler.New(log)
-	for _, def := range jobs.RegisterAll(client, rep, log) {
+	// The features service (the pricing engine): its rerun job runs only when
+	// cron-runner knows where it is.
+	var features *pipeline.Client
+	if cfg.FeaturesURL != "" {
+		features = client.WithTarget(cfg.FeaturesURL, cfg.FeaturesToken)
+	} else {
+		log.Warn().Str("event", "engine_rerun_off").Msg("FEATURES_SERVER_ENDPOINT is not set: the engine-rerun job is not registered")
+	}
+	for _, def := range jobs.RegisterAll(client, features, rep, log) {
 		if err := sched.Register(def); err != nil {
 			log.Fatal().Err(err).Str("job", def.Name).Msg("failed to register job")
 		}

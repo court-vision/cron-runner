@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"cron-runner/internal/config"
@@ -62,6 +63,19 @@ func (c *Client) WithRequestTimeout(d time.Duration) *Client {
 	cp.httpClient = &http.Client{Timeout: d}
 	return &cp
 }
+
+// WithTarget returns a copy of the client that sends to another service
+// (baseURL, with token as its bearer): the features service for the engine's
+// reruns. Timeouts, retries and logging are the same.
+func (c *Client) WithTarget(baseURL, token string) *Client {
+	cp := *c
+	cp.baseURL = strings.TrimRight(baseURL, "/")
+	cp.authToken = token
+	return &cp
+}
+
+// BaseURL is the service this client sends to.
+func (c *Client) BaseURL() string { return c.baseURL }
 
 // RequestTimeout is how long each request may run.
 func (c *Client) RequestTimeout() time.Duration { return c.httpClient.Timeout }

@@ -33,7 +33,7 @@ func testRegistry(t *testing.T) []scheduler.JobDef {
 	}
 	client := pipeline.NewClient(cfg, log)
 	rep := reporter.New(cfg.BackendURL, cfg.PipelineAuth, log)
-	return RegisterAll(client, rep, log)
+	return RegisterAll(client, client.WithTarget("http://features.test/", "features-token"), rep, log)
 }
 
 // expected mirrors the registry one-for-one. Update it deliberately when a
@@ -58,6 +58,7 @@ var expected = []struct {
 	{"news", "*/5 * * * *", false, true, 4 * time.Minute, "/v1/internal/pipelines/news"},
 	{"daily-rankings", "0 10,15 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
 	{"dime-asks", "* * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/dime-asks"},
+	{"engine-rerun", "", false, true, 2 * time.Minute, "/v1/rerun"},
 }
 
 func TestRegisterAllDefinitions(t *testing.T) {
@@ -109,6 +110,14 @@ func TestRegisterAllDefinitions(t *testing.T) {
 		wantRequest, wantCheck := time.Second, false
 		if want.name == "news" {
 			wantRequest, wantCheck = want.timeout, true
+		}
+		// The engine's rerun goes to the features service; every other job to the data-platform.
+		wantBase := "http://data.test"
+		if want.name == "engine-rerun" {
+			wantBase = "http://features.test"
+		}
+		if got := tt.Client.BaseURL(); got != wantBase {
+			t.Errorf("%s: sends to %q, want %q", want.name, got, wantBase)
 		}
 		if got := tt.Client.RequestTimeout(); got != wantRequest {
 			t.Errorf("%s: request timeout = %v, want %v", want.name, got, wantRequest)
@@ -210,6 +219,10 @@ func TestScheduleNextFire(t *testing.T) {
 // which kinds (ops.events.kind, written by the triggers in backend migrations).
 var eventJobs = map[string][]string{
 	"daily-rankings": {"post_game.finished"},
+	"engine-rerun": {
+		"post_game.finished", "verdict.changed", "note.changed",
+		"schedule.changed", "player_team.changed", "projections.stored",
+	},
 }
 
 func TestEventJobs(t *testing.T) {
@@ -230,5 +243,22 @@ func TestEventJobs(t *testing.T) {
 	}
 	if got := sched.EventJobs(); len(got) != len(eventJobs) {
 		t.Errorf("scheduler's event jobs = %v, want %v", got, eventJobs)
+	}
+}
+
+// Without the features service's address the engine's job is left out, and
+// every other job is as before.
+func TestRegisterAllWithoutFeatures(t *testing.T) {
+	log := zerolog.New(io.Discard)
+	cfg := &config.Config{BackendURL: "http://data.test", RequestTimeout: time.Second}
+	client := pipeline.NewClient(cfg, log)
+	defs := RegisterAll(client, nil, reporter.New(cfg.BackendURL, "", log), log)
+	if len(defs) != len(expected)-1 {
+		t.Fatalf("got %d jobs, want %d", len(defs), len(expected)-1)
+	}
+	for _, def := range defs {
+		if def.Name == "engine-rerun" {
+			t.Fatal("engine-rerun registered without FEATURES_SERVER_ENDPOINT")
+		}
 	}
 }
