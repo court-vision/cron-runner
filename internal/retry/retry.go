@@ -103,8 +103,17 @@ func Do(ctx context.Context, client *http.Client, req *http.Request, cfg Config,
 			}
 		}
 
-		// Clone the request for retry (body needs to be re-readable)
+		// Clone the request for retry. Clone shares the body, which the first
+		// attempt has read, so each attempt gets a fresh one from GetBody (set by
+		// http.NewRequest for an in-memory body).
 		reqCopy := req.Clone(ctx)
+		if req.GetBody != nil {
+			fresh, err := req.GetBody()
+			if err != nil {
+				return Result{Attempts: attempts, TotalTime: time.Since(start), FinalError: err}
+			}
+			reqCopy.Body = fresh
+		}
 
 		log.Debug().
 			Int("attempt", attempt+1).

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"time"
 
@@ -19,11 +20,16 @@ const recentRunsMax = 20
 // Adding a new job means adding one JobDef to the registry — nothing else changes.
 type JobDef struct {
 	Name        string
-	Schedule    string // cron expression; 5-field by default, 6-field if WithSeconds is true
+	Schedule    string // cron expression; 5-field by default, 6-field if WithSeconds is true; "" = events only
 	WithSeconds bool   // if true, Schedule's first field is seconds (e.g. "*/30 * * * * *")
-	Task        task.Task
-	Singleton   bool          // if true, a new run is dropped if the previous is still running
-	Timeout     time.Duration // 0 = no timeout; cancels the job's context when exceeded
+	// On lists the event kinds (ops.events.kind) that also start the job. The
+	// events listener (internal/events) runs it through RunEvents with the
+	// events in its request body. A job with On never runs twice at once:
+	// a clock tick that meets an event run waits for it, and the other way round.
+	On        []string
+	Task      task.Task
+	Singleton bool          // if true, a new run is dropped if the previous is still running
+	Timeout   time.Duration // 0 = no timeout; cancels the job's context when exceeded
 }
 
 // RecentRun captures basic outcome data for a single job execution.
@@ -32,6 +38,7 @@ type RecentRun struct {
 	TriggeredAt time.Time
 	Duration    time.Duration
 	Result      string // "success" | "failure"
+	Trigger     string // "clock" | "event"
 }
 
 func (r RecentRun) MarshalJSON() ([]byte, error) {
@@ -39,13 +46,20 @@ func (r RecentRun) MarshalJSON() ([]byte, error) {
 		TriggeredAt time.Time `json:"triggered_at"`
 		DurationMs  int64     `json:"duration_ms"`
 		Result      string    `json:"result"`
+		Trigger     string    `json:"trigger"`
 	}
 	return json.Marshal(wire{
 		TriggeredAt: r.TriggeredAt,
 		DurationMs:  r.Duration.Milliseconds(),
 		Result:      r.Result,
+		Trigger:     r.Trigger,
 	})
 }
+
+const (
+	TriggerClock = "clock"
+	TriggerEvent = "event"
+)
 
 // appendRun appends a run to the ring buffer, evicting the oldest if over capacity.
 func appendRun(runs []RecentRun, r RecentRun) []RecentRun {
@@ -60,6 +74,7 @@ func appendRun(runs []RecentRun, r RecentRun) []RecentRun {
 type JobStatus struct {
 	Name         string      `json:"name"`
 	Schedule     string      `json:"schedule"`
+	On           []string    `json:"on,omitempty"`
 	LastRun      *time.Time  `json:"last_run,omitempty"`
 	NextRun      *time.Time  `json:"next_run,omitempty"`
 	LastResult   string      `json:"last_result"` // "never", "running", "success", "failure"
@@ -71,6 +86,7 @@ type JobStatus struct {
 
 type jobState struct {
 	def          JobDef
+	sem          chan struct{} // one run at a time across clock and events; nil for clock-only jobs
 	lastRun      *time.Time
 	lastResult   string
 	lastError    string
@@ -106,68 +122,37 @@ func New(log zerolog.Logger) *Scheduler {
 
 // Register adds a job to the scheduler. Must be called before Start.
 func (s *Scheduler) Register(def JobDef) error {
+	if def.Schedule == "" && len(def.On) == 0 {
+		return fmt.Errorf("job %s has neither a schedule nor events", def.Name)
+	}
 	state := &jobState{
 		def:        def,
 		lastResult: "never",
+	}
+	if len(def.On) > 0 {
+		state.sem = make(chan struct{}, 1)
 	}
 
 	s.mu.Lock()
 	s.states[def.Name] = state
 	s.mu.Unlock()
 
+	if def.Schedule == "" {
+		s.log.Info().Str("job", def.Name).Strs("on", def.On).Msg("job_registered")
+		return nil
+	}
+
 	opts := []gocron.JobOption{
 		gocron.WithName(def.Name),
 		gocron.WithEventListeners(
 			gocron.BeforeJobRuns(func(jobID uuid.UUID, jobName string) {
-				s.mu.Lock()
-				s.running[jobName] = time.Now()
-				if st, ok := s.states[jobName]; ok {
-					st.lastResult = "running"
-				}
-				s.mu.Unlock()
-				s.log.Info().Str("job", jobName).Msg("job_started")
+				s.begin(jobName)
 			}),
 			gocron.AfterJobRuns(func(jobID uuid.UUID, jobName string) {
-				now := time.Now()
-				s.mu.Lock()
-				startTime := s.running[jobName]
-				delete(s.running, jobName)
-				dur := now.Sub(startTime)
-				if st, ok := s.states[jobName]; ok {
-					st.lastResult = "success"
-					st.lastRun = &now
-					st.lastError = ""
-					st.lastDuration = dur
-					st.runCount++
-					st.recentRuns = appendRun(st.recentRuns, RecentRun{
-						TriggeredAt: startTime,
-						Duration:    dur,
-						Result:      "success",
-					})
-				}
-				s.mu.Unlock()
-				s.log.Info().Str("job", jobName).Msg("job_completed")
+				s.end(jobName, TriggerClock, nil)
 			}),
 			gocron.AfterJobRunsWithError(func(jobID uuid.UUID, jobName string, err error) {
-				now := time.Now()
-				s.mu.Lock()
-				startTime := s.running[jobName]
-				delete(s.running, jobName)
-				dur := now.Sub(startTime)
-				if st, ok := s.states[jobName]; ok {
-					st.lastResult = "failure"
-					st.lastRun = &now
-					st.lastError = err.Error()
-					st.lastDuration = dur
-					st.runCount++
-					st.recentRuns = appendRun(st.recentRuns, RecentRun{
-						TriggeredAt: startTime,
-						Duration:    dur,
-						Result:      "failure",
-					})
-				}
-				s.mu.Unlock()
-				s.log.Error().Str("job", jobName).Err(err).Msg("job_failed")
+				s.end(jobName, TriggerClock, err)
 			}),
 		),
 	}
@@ -190,6 +175,15 @@ func (s *Scheduler) Register(def JobDef) error {
 				runCtx, cancel = context.WithTimeout(s.ctx, jobDef.Timeout)
 				defer cancel()
 			}
+			if state.sem != nil {
+				// An event run of this job is going: wait for it, inside this tick's timeout.
+				select {
+				case state.sem <- struct{}{}:
+					defer func() { <-state.sem }()
+				case <-runCtx.Done():
+					return fmt.Errorf("waited for an event run: %w", runCtx.Err())
+				}
+			}
 			return jobDef.Task.Run(runCtx)
 		}),
 		opts...,
@@ -201,11 +195,119 @@ func (s *Scheduler) Register(def JobDef) error {
 	s.log.Info().
 		Str("job", def.Name).
 		Str("schedule", def.Schedule).
+		Strs("on", def.On).
 		Bool("singleton", def.Singleton).
 		Dur("timeout", def.Timeout).
 		Msg("job_registered")
 
 	return nil
+}
+
+// begin records that a clock run of the job started (gocron's BeforeJobRuns).
+func (s *Scheduler) begin(jobName string) {
+	s.mu.Lock()
+	s.running[jobName] = time.Now()
+	s.mu.Unlock()
+	s.markRunning(jobName, TriggerClock)
+}
+
+// end records how a clock run of the job turned out (gocron's AfterJobRuns*).
+func (s *Scheduler) end(jobName, trigger string, err error) {
+	s.mu.Lock()
+	startTime := s.running[jobName]
+	delete(s.running, jobName)
+	s.mu.Unlock()
+	s.finish(jobName, trigger, startTime, err)
+}
+
+func (s *Scheduler) markRunning(jobName, trigger string) {
+	s.mu.Lock()
+	if st, ok := s.states[jobName]; ok {
+		st.lastResult = "running"
+	}
+	s.mu.Unlock()
+	s.log.Info().Str("job", jobName).Str("trigger", trigger).Msg("job_started")
+}
+
+// finish records a run that started at startTime. Clock runs keep their start in
+// s.running (gocron reports start and end separately); event runs hold theirs, so
+// a clock tick waiting behind an event run keeps its own start.
+func (s *Scheduler) finish(jobName, trigger string, startTime time.Time, err error) {
+	now := time.Now()
+	s.mu.Lock()
+	dur := now.Sub(startTime)
+	result := "success"
+	if err != nil {
+		result = "failure"
+	}
+	if st, ok := s.states[jobName]; ok {
+		st.lastResult = result
+		st.lastRun = &now
+		st.lastError = ""
+		if err != nil {
+			st.lastError = err.Error()
+		}
+		st.lastDuration = dur
+		st.runCount++
+		st.recentRuns = appendRun(st.recentRuns, RecentRun{
+			TriggeredAt: startTime,
+			Duration:    dur,
+			Result:      result,
+			Trigger:     trigger,
+		})
+	}
+	s.mu.Unlock()
+	if err != nil {
+		s.log.Error().Str("job", jobName).Str("trigger", trigger).Err(err).Msg("job_failed")
+		return
+	}
+	s.log.Info().Str("job", jobName).Str("trigger", trigger).Msg("job_completed")
+}
+
+// RunEvents runs the job now for the events that started it, with the events in
+// its request body, and returns how the run went. It waits for a run of the job
+// that is already going (clock or events), and is bounded by the job's timeout
+// once it starts. An unknown job, or one that takes no events, is an error.
+func (s *Scheduler) RunEvents(name string, events []task.Event) error {
+	s.mu.RLock()
+	st, ok := s.states[name]
+	s.mu.RUnlock()
+	if !ok || st.sem == nil {
+		return fmt.Errorf("job %s takes no events", name)
+	}
+
+	select {
+	case st.sem <- struct{}{}:
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+	defer func() { <-st.sem }()
+
+	runCtx := s.ctx
+	if st.def.Timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(s.ctx, st.def.Timeout)
+		defer cancel()
+	}
+
+	start := time.Now()
+	s.markRunning(name, TriggerEvent)
+	err := st.def.Task.Run(task.WithEvents(runCtx, events))
+	s.finish(name, TriggerEvent, start, err)
+	return err
+}
+
+// EventJobs maps each job that takes events to the kinds it takes.
+func (s *Scheduler) EventJobs() map[string][]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string][]string)
+	for name, st := range s.states {
+		if len(st.def.On) > 0 {
+			out[name] = append([]string(nil), st.def.On...)
+		}
+	}
+	return out
 }
 
 // Start begins the scheduler. Non-blocking.
@@ -252,6 +354,7 @@ func (s *Scheduler) Statuses() []JobStatus {
 		js := JobStatus{
 			Name:       st.def.Name,
 			Schedule:   st.def.Schedule,
+			On:         st.def.On,
 			LastRun:    st.lastRun,
 			LastResult: st.lastResult,
 			LastError:  st.lastError,

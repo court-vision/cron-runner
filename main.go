@@ -7,6 +7,7 @@ import (
 	"syscall"
 
 	"cron-runner/internal/config"
+	"cron-runner/internal/events"
 	"cron-runner/internal/jobs"
 	"cron-runner/internal/logger"
 	"cron-runner/internal/pipeline"
@@ -40,6 +41,30 @@ func main() {
 	}
 
 	srv := server.New(cfg.HTTPPort, sched, log)
+
+	// The events listener: writes to our own tables start the jobs that take
+	// them (JobDef.On). Off without DATABASE_URL: those jobs keep their clocks.
+	listenCtx, stopListening := context.WithCancel(context.Background())
+	defer stopListening()
+	listenerDone := make(chan struct{})
+	if cfg.DatabaseURL != "" {
+		store, err := events.NewPGStore(listenCtx, cfg.DatabaseURL)
+		if err != nil {
+			log.Fatal().Err(err).Msg("events store")
+		}
+		defer store.Close()
+		d := events.NewDispatcher(store, sched, sched.EventJobs(), log)
+		listener := events.NewListener(cfg.DatabaseURL, d, store, log)
+		srv.SetEvents(func() any { return listener.Status() })
+		go func() {
+			defer close(listenerDone)
+			listener.Run(listenCtx)
+		}()
+	} else {
+		close(listenerDone)
+		log.Warn().Msg("events_off: no DATABASE_URL, so jobs that take events run on their clock ticks only")
+	}
+
 	go srv.Start()
 
 	sched.Start()
@@ -53,11 +78,19 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
 	defer cancel()
 
+	// No new event runs; the scheduler's shutdown below cancels any going.
+	stopListening()
+
 	if err := sched.Shutdown(ctx); err != nil {
 		log.Error().Err(err).Msg("scheduler shutdown error")
 	}
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Error().Err(err).Msg("http server shutdown error")
+	}
+	select {
+	case <-listenerDone:
+	case <-ctx.Done():
+		log.Warn().Msg("events listener drain timeout exceeded")
 	}
 
 	log.Info().Msg("shutdown complete")

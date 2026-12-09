@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,7 +56,7 @@ var expected = []struct {
 	{"availability", "*/2 * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/availability"},
 	{"dime-checkins", "*/15 * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/dime-checkins"},
 	{"news", "*/5 * * * *", false, true, 4 * time.Minute, "/v1/internal/pipelines/news"},
-	{"daily-rankings", "0 10-16 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
+	{"daily-rankings", "0 10,15 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
 	{"dime-asks", "* * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/dime-asks"},
 }
 
@@ -180,6 +181,10 @@ func TestScheduleNextFire(t *testing.T) {
 		{"news", utc(2026, time.November, 1, 12, 0, 0), utc(2026, time.November, 1, 12, 5, 0)},
 		{"news", utc(2026, time.November, 1, 12, 7, 30), utc(2026, time.November, 1, 12, 10, 0)},
 		{"news", utc(2026, time.November, 1, 23, 58, 0), utc(2026, time.November, 2, 0, 0, 0)},
+		// daily-rankings: its event is post_game.finished; the clock ticks are fallbacks at 10:00 and 15:00 UTC.
+		{"daily-rankings", utc(2026, time.December, 9, 8, 45, 0), utc(2026, time.December, 9, 10, 0, 0)},
+		{"daily-rankings", utc(2026, time.December, 9, 10, 0, 0), utc(2026, time.December, 9, 15, 0, 0)},
+		{"daily-rankings", utc(2026, time.December, 9, 15, 0, 0), utc(2026, time.December, 10, 10, 0, 0)},
 		// dime-asks: every minute, no quiet hours (an ask is saved to the minute).
 		{"dime-asks", utc(2026, time.November, 1, 12, 0, 30), utc(2026, time.November, 1, 12, 1, 0)},
 		{"dime-asks", utc(2026, time.November, 2, 2, 29, 0), utc(2026, time.November, 2, 2, 30, 0)},
@@ -198,5 +203,32 @@ func TestScheduleNextFire(t *testing.T) {
 		if got := cron.Next(c.from); !got.Equal(c.want) {
 			t.Errorf("%s: next after %s = %s, want %s", c.job, c.from.Format(time.RFC3339), got.Format(time.RFC3339), c.want.Format(time.RFC3339))
 		}
+	}
+}
+
+// eventJobs mirrors the registry's On lists: which jobs events start, and on
+// which kinds (ops.events.kind, written by the triggers in backend migrations).
+var eventJobs = map[string][]string{
+	"daily-rankings": {"post_game.finished"},
+}
+
+func TestEventJobs(t *testing.T) {
+	for _, def := range testRegistry(t) {
+		want := eventJobs[def.Name]
+		if strings.Join(def.On, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: On = %v, want %v", def.Name, def.On, want)
+		}
+		if def.Schedule == "" && len(def.On) == 0 {
+			t.Errorf("%s: neither a clock nor events start it", def.Name)
+		}
+	}
+	sched := scheduler.New(zerolog.New(io.Discard))
+	for _, def := range testRegistry(t) {
+		if err := sched.Register(def); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := sched.EventJobs(); len(got) != len(eventJobs) {
+		t.Errorf("scheduler's event jobs = %v, want %v", got, eventJobs)
 	}
 }
