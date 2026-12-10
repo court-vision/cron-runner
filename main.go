@@ -42,7 +42,15 @@ func main() {
 	} else {
 		log.Warn().Str("event", "engine_rerun_off").Msg("FEATURES_SERVER_ENDPOINT is not set: the engine-rerun job is not registered")
 	}
-	for _, def := range jobs.RegisterAll(client, features, rep, log) {
+	// The backend API: Dime's events and the late-scratch swap run only when
+	// cron-runner knows where it is (the same pipeline token).
+	var api *pipeline.Client
+	if cfg.APIURL != "" {
+		api = client.WithTarget(cfg.APIURL, cfg.PipelineAuth)
+	} else {
+		log.Warn().Str("event", "api_jobs_off").Msg("BACKEND_INTERNAL_URL is not set: the dime-events and late-scratch jobs are not registered")
+	}
+	for _, def := range jobs.RegisterAll(client, jobs.Targets{Features: features, API: api}, rep, log) {
 		if err := sched.Register(def); err != nil {
 			log.Fatal().Err(err).Str("job", def.Name).Msg("failed to register job")
 		}

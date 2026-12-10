@@ -109,6 +109,42 @@ import (
 //	               the engine answers once its new state is published (about
 //	               150 ms for the league), or 200 skipped when it has no
 //	               database. Registered only when FEATURES_SERVER_ENDPOINT is set.
+//	news-claims    The news reader (Jev, in shadow): what each new injury,
+//	               availability or lineup item says about its players' next game,
+//	               stored in nba.news_claims. Events only: a news.stored event
+//	               (an item the news feed stored) starts it, and the endpoint
+//	               asks nothing when nothing is unread, the reader is off or the
+//	               month's cap is spent. It answers when the run is done (a few
+//	               requests to an outside model, one after another), so its
+//	               request gets the job's time, and a run that failed is
+//	               reported failed though it answered 200 (its events are sent
+//	               again). (Until step 2 the news trigger started it.)
+//	analyst        The analyst's morning run (one AI read per short-listed
+//	               player, a daily spend): started when the morning's boards are
+//	               stored (boards.stored), with clock ticks at 10:30 and 15:30
+//	               UTC that start a run a failed one left due. ?if_due=true: the
+//	               endpoint starts it only when the projection and boards are in,
+//	               none is running and none has succeeded today, and answers at
+//	               once (the run takes minutes). (Until step 2 the morning build
+//	               started it, and each later morning tick again.)
+//	dime-events    Dime's event check-ins: a news item stored (news.stored) or a
+//	               late scratch (verdict.reaction, the availability run's own
+//	               record of a verdict change for a game not yet tipped) becomes
+//	               an event on every team Dime runs that rosters the player.
+//	               POST /v1/internal/jobs/events/dime on the backend API; an
+//	               event sent twice records nothing new. Events only.
+//	               Registered only when BACKEND_INTERNAL_URL is set.
+//	late-scratch   The late-scratch swap: each verdict.reaction change is
+//	               answered on every team whose Late scratches level is notify
+//	               or act (bench him, or start him), in the order the verdicts
+//	               changed, and the owner emailed what it did or suggests.
+//	               POST /v1/internal/jobs/events/late-scratch on the backend
+//	               API, which answers each change once however often it is sent
+//	               (and 500 when one must be sent again). A pass reads each
+//	               team's board and may write it, so its request gets most of
+//	               the job's ten minutes. Events only. Registered only when
+//	               BACKEND_INTERNAL_URL is set. (Until step 2 the availability
+//	               run posted each change and sent the emails itself.)
 //	dime-asks      What users asked Dime to do at a time ("at 6:30 tonight, check
 //	               whether he plays"): the endpoint asks the backend to start each
 //	               ask that is due, once, as a check-in of its own (one Dime turn
@@ -132,12 +168,34 @@ var engineInputs = []string{
 	"projections.stored",
 }
 
+// newsInputs are what the news feed stores: each item it adds to nba.news_items
+// (backend migration 0067).
+var newsInputs = []string{"news.stored"}
+
+// lateScratches are the availability run's own record of the verdict changes a
+// late scratch answers (recorded with ops.emit_event in its write).
+var lateScratches = []string{"verdict.reaction"}
+
+// boardsStored are the morning's boards written to nba.daily_rankings (0067).
+var boardsStored = []string{"boards.stored"}
+
+// lateScratchTimeout bounds one late-scratch call: each change reads (and at act
+// may write) the board of every team at notify or act, a minute at worst each.
+const lateScratchTimeout = 10 * time.Minute
+
+// Targets are the services other than the data-platform that jobs call. A nil
+// target leaves its jobs out, and their events wait in ops.events.
+type Targets struct {
+	Features *pipeline.Client // the features service (the pricing engine)
+	API      *pipeline.Client // the backend API
+}
+
 // RegisterAll returns all scheduled job definitions.
 // To add a new job, append a JobDef here — no other changes needed.
 //
-// client sends to the data-platform; features, when not nil, to the features
-// service (the pricing engine), whose job is left out without it.
-func RegisterAll(client, features *pipeline.Client, rep *reporter.Reporter, log zerolog.Logger) []scheduler.JobDef {
+// client sends to the data-platform; targets name the other services, whose
+// jobs are left out without them.
+func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporter, log zerolog.Logger) []scheduler.JobDef {
 	// trigger builds the fire-and-forget task shared by every job. name is both
 	// the log field and the job_name reported to /v1/internal/cron/job-runs.
 	trigger := func(name, endpoint string) *task.TriggerTask {
@@ -245,9 +303,55 @@ func RegisterAll(client, features *pipeline.Client, rep *reporter.Reporter, log 
 		},
 	}
 
-	if features != nil {
+	// The news reader answers when its run is done: its request gets the news
+	// tick's time, and a run that failed is a failure (its events are sent again).
+	claims := trigger("news-claims", "/v1/internal/pipelines/news-claims")
+	claims.Client = client.WithRequestTimeout(newsTimeout)
+	claims.CheckStatus = true
+	defs = append(defs,
+		scheduler.JobDef{
+			Name:      "news-claims",
+			On:        newsInputs,
+			Singleton: true,
+			Timeout:   newsTimeout + time.Minute,
+			Task:      claims,
+		},
+		scheduler.JobDef{
+			Name:      "analyst",
+			Schedule:  "30 10,15 * * *", // fallbacks: a run a failed one left due, after each morning-build tick
+			On:        boardsStored,
+			Singleton: true,
+			Timeout:   2 * time.Minute,
+			Task:      trigger("analyst", "/v1/internal/pipelines/analyst?if_due=true"),
+		},
+	)
+
+	if targets.API != nil {
+		dime := trigger("dime-events", "/v1/internal/jobs/events/dime")
+		dime.Client = targets.API
+		late := trigger("late-scratch", "/v1/internal/jobs/events/late-scratch")
+		late.Client = targets.API.WithRequestTimeout(lateScratchTimeout - time.Minute)
+		defs = append(defs,
+			scheduler.JobDef{
+				Name:      "dime-events",
+				On:        append(append([]string{}, newsInputs...), lateScratches...),
+				Singleton: true,
+				Timeout:   2 * time.Minute,
+				Task:      dime,
+			},
+			scheduler.JobDef{
+				Name:      "late-scratch",
+				On:        lateScratches,
+				Singleton: true,
+				Timeout:   lateScratchTimeout,
+				Task:      late,
+			},
+		)
+	}
+
+	if targets.Features != nil {
 		rerun := trigger("engine-rerun", "/v1/rerun")
-		rerun.Client = features
+		rerun.Client = targets.Features
 		defs = append(defs, scheduler.JobDef{
 			Name:      "engine-rerun",
 			On:        engineInputs,
