@@ -34,7 +34,7 @@ import (
 // another service polls our own data. See internal/events and the "One trigger
 // runner: cron-runner" plan.
 //
-//	pre-game       Injury status, breakout detection, lineup alerts. The endpoint
+//	pre-game       Daily actions, lineup alerts. The endpoint
 //	               opens 150 min before the first tip of the NBA date. Every
 //	               15 min 13:00–01:45 UTC (9 AM–9:45 PM EDT / 8 AM–8:45 PM EST),
 //	               early enough for a noon-ET holiday matinee in either offset.
@@ -207,7 +207,9 @@ var boardsStored = []string{"boards.stored"}
 
 // pickupsTimeout bounds one scheduled-pickups call: a few ESPN calls for each
 // row it takes (four at most), then the emails. A run that outlasts its minute
-// skips the next tick (Singleton).
+// skips the next tick (Singleton). A call that times out is retried like any
+// network error; the retry finds the rows still leased by the first run and
+// answers ran=false, so the backend's leases are what keep it from acting twice.
 const pickupsTimeout = 150 * time.Second
 
 // dimeTimeout bounds the calls that start Dime's turns (check-ins, asks): they
