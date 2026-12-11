@@ -101,10 +101,15 @@ import (
 //	               query. (Until 2026-12-09 it tried hourly 10:00–16:00 UTC.)
 //	engine-rerun   The pricing engine (features service) builds its state again
 //	               from the tables when what it reads changes: a verdict, a
-//	               note, the schedule, a player's team, a stored snapshot, or
-//	               last night's box scores (post_game.finished). Events only, no
-//	               clock: the engine has no poll of its own, and cron-runner's
-//	               backstop pass covers a missed notify. POST /v1/rerun on the
+//	               note, the schedule, a player's team, a stored snapshot, a
+//	               game's box score at its final (box_scores.stored, from the
+//	               live-stats run), or last night's box scores
+//	               (post_game.finished). Its clock is the day turning: the
+//	               engine prices from the fantasy day, which turns at 3 AM ET,
+//	               so it runs at 07:05 and 08:05 UTC (one of them is 3:05 AM ET
+//	               whatever the season; the other changes nothing). The engine
+//	               has no poll of its own, and cron-runner's backstop pass
+//	               covers a missed notify. POST /v1/rerun on the
 //	               features service (FEATURES_SERVER_ENDPOINT, FEATURES_TOKEN);
 //	               the engine answers once its new state is published (about
 //	               150 ms for the league), or 200 skipped when it has no
@@ -158,7 +163,9 @@ import (
 const newsTimeout = 4 * time.Minute
 
 // engineInputs are the event kinds the pricing engine reruns on: every write to
-// a table it reads (the triggers in backend migration 0066).
+// a table it reads (the triggers in backend migration 0066), and each final box
+// score the live-stats run writes into the game log (box_scores.stored,
+// recorded in its write).
 var engineInputs = []string{
 	"post_game.finished",
 	"verdict.changed",
@@ -166,6 +173,7 @@ var engineInputs = []string{
 	"schedule.changed",
 	"player_team.changed",
 	"projections.stored",
+	"box_scores.stored",
 }
 
 // newsInputs are what the news feed stores: each item it adds to nba.news_items
@@ -354,6 +362,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		rerun.Client = targets.Features
 		defs = append(defs, scheduler.JobDef{
 			Name:      "engine-rerun",
+			Schedule:  "5 7,8 * * *", // the day turning: 3:05 AM ET is 07:05 UTC in summer, 08:05 UTC in winter
 			On:        engineInputs,
 			Singleton: true,
 			Timeout:   2 * time.Minute,
