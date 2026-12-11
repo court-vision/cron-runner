@@ -7,8 +7,14 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// New creates a configured zerolog logger.
+// New creates a configured zerolog logger for cron-runner.
 func New(level string, jsonFormat bool) zerolog.Logger {
+	return Named("cron-runner", level, jsonFormat)
+}
+
+// Named creates a configured zerolog logger whose lines carry service=name
+// (the live wire, which is built from this repo, logs as "live-wire").
+func Named(name, level string, jsonFormat bool) zerolog.Logger {
 	var logger zerolog.Logger
 
 	if jsonFormat {
@@ -22,7 +28,7 @@ func New(level string, jsonFormat bool) zerolog.Logger {
 
 	logger = logger.With().
 		Timestamp().
-		Str("service", "cron-runner").
+		Str("service", name).
 		Logger()
 
 	switch level {

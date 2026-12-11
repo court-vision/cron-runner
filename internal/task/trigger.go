@@ -30,6 +30,10 @@ type TriggerTask struct {
 	// CheckStatus also fails a 2xx answer whose body says status "error" (a
 	// pipeline endpoint that ran its pipeline and reports how it went).
 	CheckStatus bool
+	// Then, when set, gets the answer of each run that succeeded (the
+	// live-stats job hands it to the live wire). It must return at once: the
+	// run waits for it.
+	Then func(answer string)
 }
 
 func (t *TriggerTask) Name() string { return "trigger:" + t.Endpoint }
@@ -109,6 +113,9 @@ func (t *TriggerTask) Run(ctx context.Context) error {
 		Int("status_code", result.StatusCode).
 		Dur("duration", result.Duration).
 		Msg("trigger_succeeded")
+	if t.Then != nil {
+		t.Then(result.ResponseBody)
+	}
 	return nil
 }
 

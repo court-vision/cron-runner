@@ -308,3 +308,36 @@ func TestRegisterAllWithoutTargets(t *testing.T) {
 		}
 	}
 }
+
+// TestOnlyLiveStatsFeedsTheWire: each live-stats answer goes to the live wire
+// when cron-runner has one, and no other job's does.
+func TestOnlyLiveStatsFeedsTheWire(t *testing.T) {
+	log := zerolog.New(io.Discard)
+	cfg := &config.Config{BackendURL: "http://data.test", PipelineAuth: "test-token", RequestTimeout: time.Second}
+	client := pipeline.NewClient(cfg, log)
+	rep := reporter.New(cfg.BackendURL, cfg.PipelineAuth, log)
+
+	var got []string
+	defs := RegisterAll(client, Targets{Wire: func(a string) { got = append(got, a) }}, rep, log)
+	fed := 0
+	for _, def := range defs {
+		tt, ok := def.Task.(*task.TriggerTask)
+		if !ok || tt.Then == nil {
+			continue
+		}
+		fed++
+		if def.Name != "live-stats" {
+			t.Errorf("%s feeds the wire", def.Name)
+		}
+		tt.Then("answer")
+	}
+	if fed != 1 || len(got) != 1 || got[0] != "answer" {
+		t.Fatalf("live-stats fed %d, got %q", fed, got)
+	}
+
+	for _, def := range RegisterAll(client, Targets{}, rep, log) {
+		if tt, ok := def.Task.(*task.TriggerTask); ok && tt.Then != nil {
+			t.Errorf("%s has a Then with no wire", def.Name)
+		}
+	}
+}
