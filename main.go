@@ -43,13 +43,14 @@ func main() {
 	} else {
 		log.Warn().Str("event", "engine_rerun_off").Msg("FEATURES_SERVER_ENDPOINT is not set: the engine-rerun job is not registered")
 	}
-	// The backend API: Dime's events and the late-scratch swap run only when
+	// The backend API: the scheduled pickups, Dime's check-ins, asks and events,
+	// the late-scratch swap and the question retention sweep run only when
 	// cron-runner knows where it is (the same pipeline token).
 	var api *pipeline.Client
 	if cfg.APIURL != "" {
 		api = client.WithTarget(cfg.APIURL, cfg.PipelineAuth)
 	} else {
-		log.Warn().Str("event", "api_jobs_off").Msg("BACKEND_INTERNAL_URL is not set: the dime-events and late-scratch jobs are not registered")
+		log.Warn().Str("event", "api_jobs_off").Msg("BACKEND_INTERNAL_URL is not set: the backend's jobs (scheduled-pickups, dime-checkins, dime-asks, question-retention, dime-events, late-scratch) are not registered")
 	}
 	// The live wire: each live-stats answer's sheet goes on to it, off the
 	// job's path (the forwarder sends; the job only hands it over).

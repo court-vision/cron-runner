@@ -55,14 +55,15 @@ var expected = []struct {
 	{"schedule-sync", "0 12 * * 1", false, true, 5 * time.Minute, "/v1/internal/pipelines/game-start-times?source=cdn"},
 	{"playoffs", "0 6 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/playoffs"},
 	{"preseason-market", "0 11 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/preseason-market"},
-	{"scheduled-pickups", "* * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/scheduled-pickups"},
 	{"availability", "*/2 * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/availability"},
-	{"dime-checkins", "*/15 * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/dime-checkins"},
 	{"news", "*/5 * * * *", false, true, 4 * time.Minute, "/v1/internal/pipelines/news"},
 	{"daily-rankings", "0 10,15 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
-	{"dime-asks", "* * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/dime-asks"},
 	{"news-claims", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/news-claims"},
 	{"analyst", "30 10,15 * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/analyst?if_due=true"},
+	{"scheduled-pickups", "* * * * *", false, true, 3 * time.Minute, "/v1/internal/jobs/pickups/run"},
+	{"dime-checkins", "*/15 * * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/checkins/run"},
+	{"dime-asks", "* * * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/asks/run"},
+	{"question-retention", "20 9 * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/ai/questions/redact"},
 	{"dime-events", "", false, true, 2 * time.Minute, "/v1/internal/jobs/events/dime"},
 	{"late-scratch", "", false, true, 10 * time.Minute, "/v1/internal/jobs/events/late-scratch"},
 	{"engine-rerun", "5 7,8 * * *", false, true, 2 * time.Minute, "/v1/rerun"},
@@ -71,9 +72,13 @@ var expected = []struct {
 // requestTimeouts are the jobs whose requests may run longer than REQUEST_TIMEOUT
 // (a second in these tests): endpoints that answer only when their work is done.
 var requestTimeouts = map[string]time.Duration{
-	"news":         4 * time.Minute,
-	"news-claims":  4 * time.Minute,
-	"late-scratch": 9 * time.Minute,
+	"news":               4 * time.Minute,
+	"news-claims":        4 * time.Minute,
+	"scheduled-pickups":  150 * time.Second,
+	"dime-checkins":      45 * time.Second,
+	"dime-asks":          45 * time.Second,
+	"question-retention": 90 * time.Second,
+	"late-scratch":       9 * time.Minute,
 }
 
 // checked are the jobs whose 2xx answer still fails when its body says status "error".
@@ -81,9 +86,13 @@ var checked = map[string]bool{"news": true, "news-claims": true}
 
 // bases are the jobs that call a service other than the data-platform.
 var bases = map[string]string{
-	"engine-rerun": "http://features.test",
-	"dime-events":  "http://api.test",
-	"late-scratch": "http://api.test",
+	"engine-rerun":       "http://features.test",
+	"scheduled-pickups":  "http://api.test",
+	"dime-checkins":      "http://api.test",
+	"dime-asks":          "http://api.test",
+	"question-retention": "http://api.test",
+	"dime-events":        "http://api.test",
+	"late-scratch":       "http://api.test",
 }
 
 func TestRegisterAllDefinitions(t *testing.T) {
@@ -228,6 +237,9 @@ func TestScheduleNextFire(t *testing.T) {
 		{"dime-asks", utc(2026, time.November, 1, 12, 0, 30), utc(2026, time.November, 1, 12, 1, 0)},
 		{"dime-asks", utc(2026, time.November, 2, 2, 29, 0), utc(2026, time.November, 2, 2, 30, 0)},
 		{"dime-asks", utc(2026, time.November, 1, 23, 59, 0), utc(2026, time.November, 2, 0, 0, 0)},
+		// question-retention: once a day at 09:20 UTC.
+		{"question-retention", utc(2026, time.December, 11, 9, 0, 0), utc(2026, time.December, 11, 9, 20, 0)},
+		{"question-retention", utc(2026, time.December, 11, 9, 20, 0), utc(2026, time.December, 12, 9, 20, 0)},
 	}
 
 	for _, c := range cases {
@@ -280,6 +292,9 @@ func TestEventJobs(t *testing.T) {
 	}
 }
 
+// apiJobs are the jobs that call the backend API.
+var apiJobs = []string{"scheduled-pickups", "dime-checkins", "dime-asks", "question-retention", "dime-events", "late-scratch"}
+
 // Without the features service's or the backend API's address their jobs are
 // left out, and every other job is as before.
 func TestRegisterAllWithoutTargets(t *testing.T) {
@@ -291,9 +306,9 @@ func TestRegisterAllWithoutTargets(t *testing.T) {
 		targets Targets
 		absent  []string
 	}{
-		{Targets{}, []string{"engine-rerun", "dime-events", "late-scratch"}},
+		{Targets{}, append([]string{"engine-rerun"}, apiJobs...)},
 		{Targets{API: client.WithTarget("http://api.test", "t")}, []string{"engine-rerun"}},
-		{Targets{Features: client.WithTarget("http://features.test", "t")}, []string{"dime-events", "late-scratch"}},
+		{Targets{Features: client.WithTarget("http://features.test", "t")}, apiJobs},
 	} {
 		defs := RegisterAll(client, c.targets, rep, log)
 		if len(defs) != len(expected)-len(c.absent) {
