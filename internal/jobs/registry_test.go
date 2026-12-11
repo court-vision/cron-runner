@@ -33,7 +33,10 @@ func testRegistry(t *testing.T) []scheduler.JobDef {
 	}
 	client := pipeline.NewClient(cfg, log)
 	rep := reporter.New(cfg.BackendURL, cfg.PipelineAuth, log)
-	return RegisterAll(client, client.WithTarget("http://features.test/", "features-token"), rep, log)
+	return RegisterAll(client, Targets{
+		Features: client.WithTarget("http://features.test/", "features-token"),
+		API:      client.WithTarget("http://api.test/", "test-token"),
+	}, rep, log)
 }
 
 // expected mirrors the registry one-for-one. Update it deliberately when a
@@ -58,7 +61,29 @@ var expected = []struct {
 	{"news", "*/5 * * * *", false, true, 4 * time.Minute, "/v1/internal/pipelines/news"},
 	{"daily-rankings", "0 10,15 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
 	{"dime-asks", "* * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/dime-asks"},
+	{"news-claims", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/news-claims"},
+	{"analyst", "30 10,15 * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/analyst?if_due=true"},
+	{"dime-events", "", false, true, 2 * time.Minute, "/v1/internal/jobs/events/dime"},
+	{"late-scratch", "", false, true, 10 * time.Minute, "/v1/internal/jobs/events/late-scratch"},
 	{"engine-rerun", "", false, true, 2 * time.Minute, "/v1/rerun"},
+}
+
+// requestTimeouts are the jobs whose requests may run longer than REQUEST_TIMEOUT
+// (a second in these tests): endpoints that answer only when their work is done.
+var requestTimeouts = map[string]time.Duration{
+	"news":         4 * time.Minute,
+	"news-claims":  4 * time.Minute,
+	"late-scratch": 9 * time.Minute,
+}
+
+// checked are the jobs whose 2xx answer still fails when its body says status "error".
+var checked = map[string]bool{"news": true, "news-claims": true}
+
+// bases are the jobs that call a service other than the data-platform.
+var bases = map[string]string{
+	"engine-rerun": "http://features.test",
+	"dime-events":  "http://api.test",
+	"late-scratch": "http://api.test",
 }
 
 func TestRegisterAllDefinitions(t *testing.T) {
@@ -106,15 +131,16 @@ func TestRegisterAllDefinitions(t *testing.T) {
 			t.Errorf("%s: client/reporter not wired", want.name)
 			continue
 		}
-		// Every job but news uses REQUEST_TIMEOUT (a second here) and trusts a 2xx
-		wantRequest, wantCheck := time.Second, false
-		if want.name == "news" {
-			wantRequest, wantCheck = want.timeout, true
+		// Most jobs use REQUEST_TIMEOUT (a second here) and trust a 2xx
+		wantRequest, wantCheck := time.Second, checked[want.name]
+		if d, ok := requestTimeouts[want.name]; ok {
+			wantRequest = d
 		}
-		// The engine's rerun goes to the features service; every other job to the data-platform.
+		// The engine's rerun goes to the features service, Dime's events and the
+		// late-scratch swap to the backend API, every other job to the data-platform.
 		wantBase := "http://data.test"
-		if want.name == "engine-rerun" {
-			wantBase = "http://features.test"
+		if b, ok := bases[want.name]; ok {
+			wantBase = b
 		}
 		if got := tt.Client.BaseURL(); got != wantBase {
 			t.Errorf("%s: sends to %q, want %q", want.name, got, wantBase)
@@ -194,6 +220,10 @@ func TestScheduleNextFire(t *testing.T) {
 		{"daily-rankings", utc(2026, time.December, 9, 8, 45, 0), utc(2026, time.December, 9, 10, 0, 0)},
 		{"daily-rankings", utc(2026, time.December, 9, 10, 0, 0), utc(2026, time.December, 9, 15, 0, 0)},
 		{"daily-rankings", utc(2026, time.December, 9, 15, 0, 0), utc(2026, time.December, 10, 10, 0, 0)},
+		// analyst: its event is boards.stored; the clock ticks at 10:30 and 15:30 UTC start a run a failed one left due.
+		{"analyst", utc(2026, time.December, 10, 10, 0, 0), utc(2026, time.December, 10, 10, 30, 0)},
+		{"analyst", utc(2026, time.December, 10, 10, 30, 0), utc(2026, time.December, 10, 15, 30, 0)},
+		{"analyst", utc(2026, time.December, 10, 15, 30, 0), utc(2026, time.December, 11, 10, 30, 0)},
 		// dime-asks: every minute, no quiet hours (an ask is saved to the minute).
 		{"dime-asks", utc(2026, time.November, 1, 12, 0, 30), utc(2026, time.November, 1, 12, 1, 0)},
 		{"dime-asks", utc(2026, time.November, 2, 2, 29, 0), utc(2026, time.November, 2, 2, 30, 0)},
@@ -219,6 +249,10 @@ func TestScheduleNextFire(t *testing.T) {
 // which kinds (ops.events.kind, written by the triggers in backend migrations).
 var eventJobs = map[string][]string{
 	"daily-rankings": {"post_game.finished"},
+	"news-claims":    {"news.stored"},
+	"analyst":        {"boards.stored"},
+	"dime-events":    {"news.stored", "verdict.reaction"},
+	"late-scratch":   {"verdict.reaction"},
 	"engine-rerun": {
 		"post_game.finished", "verdict.changed", "note.changed",
 		"schedule.changed", "player_team.changed", "projections.stored",
@@ -246,19 +280,31 @@ func TestEventJobs(t *testing.T) {
 	}
 }
 
-// Without the features service's address the engine's job is left out, and
-// every other job is as before.
-func TestRegisterAllWithoutFeatures(t *testing.T) {
+// Without the features service's or the backend API's address their jobs are
+// left out, and every other job is as before.
+func TestRegisterAllWithoutTargets(t *testing.T) {
 	log := zerolog.New(io.Discard)
 	cfg := &config.Config{BackendURL: "http://data.test", RequestTimeout: time.Second}
 	client := pipeline.NewClient(cfg, log)
-	defs := RegisterAll(client, nil, reporter.New(cfg.BackendURL, "", log), log)
-	if len(defs) != len(expected)-1 {
-		t.Fatalf("got %d jobs, want %d", len(defs), len(expected)-1)
-	}
-	for _, def := range defs {
-		if def.Name == "engine-rerun" {
-			t.Fatal("engine-rerun registered without FEATURES_SERVER_ENDPOINT")
+	rep := reporter.New(cfg.BackendURL, "", log)
+	for _, c := range []struct {
+		targets Targets
+		absent  []string
+	}{
+		{Targets{}, []string{"engine-rerun", "dime-events", "late-scratch"}},
+		{Targets{API: client.WithTarget("http://api.test", "t")}, []string{"engine-rerun"}},
+		{Targets{Features: client.WithTarget("http://features.test", "t")}, []string{"dime-events", "late-scratch"}},
+	} {
+		defs := RegisterAll(client, c.targets, rep, log)
+		if len(defs) != len(expected)-len(c.absent) {
+			t.Fatalf("%+v: got %d jobs, want %d", c.targets, len(defs), len(expected)-len(c.absent))
+		}
+		for _, def := range defs {
+			for _, name := range c.absent {
+				if def.Name == name {
+					t.Fatalf("%s registered without its service's address", name)
+				}
+			}
 		}
 	}
 }

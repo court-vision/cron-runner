@@ -26,6 +26,13 @@ type Config struct {
 	FeaturesURL   string
 	FeaturesToken string
 
+	// The backend API (BACKEND_URL above is the data platform, by history), for
+	// the event jobs that call it: Dime's events and the late-scratch swap. The
+	// data platform's name for it, BACKEND_INTERNAL_URL, and the same pipeline
+	// token. Optional: without it those jobs are not registered and their events
+	// wait in ops.events.
+	APIURL string
+
 	// Retry settings (used by pipeline client for all requests)
 	MaxRetries     int
 	InitialBackoff time.Duration
@@ -60,6 +67,7 @@ func Load() (*Config, error) {
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		FeaturesURL:         os.Getenv("FEATURES_SERVER_ENDPOINT"),
 		FeaturesToken:       os.Getenv("FEATURES_TOKEN"),
+		APIURL:              os.Getenv("BACKEND_INTERNAL_URL"),
 		MaxRetries:          getEnvIntOrDefault("MAX_RETRIES", 3),
 		InitialBackoff:      getEnvDurationOrDefault("INITIAL_BACKOFF", 2*time.Second),
 		MaxBackoff:          getEnvDurationOrDefault("MAX_BACKOFF", 30*time.Second),
