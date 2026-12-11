@@ -1,0 +1,193 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func compact(t *testing.T, body string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := json.Compact(&b, []byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func publish(t *testing.T, h *Hub, body string) Published {
+	t.Helper()
+	c := compact(t, body)
+	s, err := ParseSheet(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h.Publish(s, c)
+}
+
+// queued is every frame waiting on st.
+func queued(st *stream) []string {
+	var out []string
+	for {
+		select {
+		case f := <-st.frames:
+			out = append(out, string(f))
+		default:
+			return out
+		}
+	}
+}
+
+func TestAStreamStartsFromTheHeldSheet(t *testing.T) {
+	h := NewHub(10, 10, 4)
+	st, first, err := h.join("1.2.3.4")
+	if err != nil || first != nil {
+		t.Fatalf("before any sheet: first %q, err %v", first, err)
+	}
+	p := publish(t, h, night)
+	if p.Kind() != "snapshot" || p.Streams != 1 {
+		t.Fatalf("first sheet: %+v", p)
+	}
+	frames := queued(st)
+	if len(frames) != 1 || !strings.HasPrefix(frames[0], "id: 1\nevent: snapshot\ndata: {\"game_date\":\"2026-12-11\"") ||
+		!strings.HasSuffix(frames[0], "}\n\n") || strings.Count(frames[0], "\n") != 4 {
+		t.Fatalf("snapshot frame: %q", frames)
+	}
+
+	late, first, err := h.join("5.6.7.8")
+	if err != nil || !strings.HasPrefix(string(first), "id: 1\nevent: snapshot\n") {
+		t.Fatalf("a later stream starts from the sheet: %q, %v", first, err)
+	}
+	if queued(late) != nil {
+		t.Fatal("a later stream was sent the first sheet twice")
+	}
+}
+
+func TestARunSendsWhatChangedAndThenTheFinals(t *testing.T) {
+	h := NewHub(10, 10, 4)
+	publish(t, h, night)
+	st, _, _ := h.join("1.2.3.4")
+
+	if p := publish(t, h, strings.ReplaceAll(night, "01:30:00", "01:30:15")); p.Kind() != "none" || p.Bytes != 0 {
+		t.Fatalf("stamps only: %+v", p)
+	}
+	if f := queued(st); f != nil {
+		t.Fatalf("stamps only sent %q", f)
+	}
+
+	final := strings.Replace(night, `"period": 3, "game_clock": "PT08M12.00S", "game_status": 2,`, `"period": 4, "game_clock": "", "game_status": 3,`, 1)
+	final = strings.Replace(final, `"fpts": 41`, `"fpts": 52`, 1)
+	p := publish(t, h, final)
+	if p.Kind() != "lines" || len(p.Change.Finals) != 1 {
+		t.Fatalf("final: %+v", p)
+	}
+	frames := queued(st)
+	if len(frames) != 2 {
+		t.Fatalf("want lines then final, got %q", frames)
+	}
+	if !strings.HasPrefix(frames[0], "id: 2\nevent: lines\ndata: ") || !strings.Contains(frames[0], `"fpts":52`) ||
+		strings.Contains(frames[0], "De'Aaron Fox") || !strings.Contains(frames[0], `"games":[{`) {
+		t.Fatalf("lines frame: %q", frames[0])
+	}
+	if frames[1] != "id: 3\nevent: final\ndata: {\"game_date\":\"2026-12-11\",\"game_id\":\"0022600400\"}\n\n" {
+		t.Fatalf("final frame: %q", frames[1])
+	}
+	if p.Bytes != len(frames[0])+len(frames[1]) {
+		t.Fatalf("bytes %d, frames %d", p.Bytes, len(frames[0])+len(frames[1]))
+	}
+}
+
+func TestAStreamThatFallsBehindIsCut(t *testing.T) {
+	h := NewHub(10, 10, 1)
+	st, _, _ := h.join("1.2.3.4")
+	publish(t, h, night)
+	publish(t, h, strings.ReplaceAll(night, "2026-12-11", "2026-12-12"))
+	select {
+	case <-st.gone:
+	default:
+		t.Fatal("a stream two frames behind with room for one was kept")
+	}
+	if s := h.Status(); s.Streams != 0 || s.Dropped != 1 || s.Addresses != 0 {
+		t.Fatalf("status: %+v", s)
+	}
+	h.leave(st) // the stream's own leave after the cut changes nothing
+	if s := h.Status(); s.Streams != 0 || s.Dropped != 1 {
+		t.Fatalf("status after leave: %+v", s)
+	}
+}
+
+func TestTheCaps(t *testing.T) {
+	h := NewHub(3, 2, 4)
+	a1, _, _ := h.join("1.2.3.4")
+	if _, _, err := h.join("1.2.3.4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.join("1.2.3.4"); err != ErrTooMany {
+		t.Fatalf("third from one address: %v", err)
+	}
+	if _, _, err := h.join("5.6.7.8"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.join("9.9.9.9"); err != ErrFull {
+		t.Fatalf("over the wire's cap: %v", err)
+	}
+	h.leave(a1)
+	if _, _, err := h.join("1.2.3.4"); err != nil {
+		t.Fatalf("a place freed: %v", err)
+	}
+	h.CloseAll()
+	select {
+	case <-a1.gone:
+	default:
+		t.Fatal("left stream not closed")
+	}
+	if s := h.Status(); s.Streams != 0 || s.Addresses != 0 {
+		t.Fatalf("after CloseAll: %+v", s)
+	}
+	if st, _, err := h.join("1.2.3.4"); err != ErrClosed || st != nil {
+		t.Fatalf("a join while shutting down: %v", err)
+	}
+	if s := h.Status(); s.Streams != 0 || s.Addresses != 0 {
+		t.Fatalf("a refused join took a place: %+v", s)
+	}
+}
+
+func TestASnapshotRunStillSendsItsFinals(t *testing.T) {
+	h := NewHub(10, 10, 4)
+	publish(t, h, night)
+	st, _, _ := h.join("1.2.3.4")
+
+	// The game ends and, in the same run, the not-yet-tipped game's row goes.
+	final := strings.Replace(night, `"period": 3, "game_clock": "PT08M12.00S", "game_status": 2,`, `"period": 4, "game_clock": "", "game_status": 3,`, 1)
+	s, err := ParseSheet(compact(t, final))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Games = s.Games[:1]
+	body, _ := json.Marshal(s)
+	p := h.Publish(s, body)
+	if p.Kind() != "snapshot" || len(p.Change.Finals) != 1 {
+		t.Fatalf("snapshot with a final: %+v", p)
+	}
+	frames := queued(st)
+	if len(frames) != 2 || !strings.HasPrefix(frames[0], "id: 2\nevent: snapshot\n") ||
+		frames[1] != "id: 3\nevent: final\ndata: {\"game_date\":\"2026-12-11\",\"game_id\":\"0022600400\"}\n\n" {
+		t.Fatalf("want the snapshot then the final, got %q", frames)
+	}
+	if p.Bytes != len(frames[0])+len(frames[1]) {
+		t.Fatalf("bytes %d, frames %d", p.Bytes, len(frames[0])+len(frames[1]))
+	}
+}
+
+func TestStatusShowsTheHeldSheet(t *testing.T) {
+	h := NewHub(10, 10, 4)
+	if s := h.Status(); s.Sheet != nil {
+		t.Fatalf("no sheet yet: %+v", s.Sheet)
+	}
+	publish(t, h, night)
+	s := h.Status()
+	if s.Published != 1 || s.Sheet == nil || s.Sheet.GameDate != "2026-12-11" || s.Sheet.Games != 2 || s.Sheet.Lines != 2 {
+		t.Fatalf("status: %+v %+v", s, s.Sheet)
+	}
+}

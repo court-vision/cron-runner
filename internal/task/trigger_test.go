@@ -189,3 +189,49 @@ func TestWithRequestTimeoutLeavesTheOriginal(t *testing.T) {
 		t.Fatalf("timeouts = %v / %v, want 30s / 4m", base.RequestTimeout(), long.RequestTimeout())
 	}
 }
+
+// TestRunThen: Then gets each succeeded run's answer (the live-stats job hands
+// it to the live wire), and nothing from a failed run.
+func TestRunThen(t *testing.T) {
+	var mu sync.Mutex
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		n++
+		first := n == 1
+		mu.Unlock()
+		if !first {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"success","data":{"sheet":{"game_date":"2026-12-11"}}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	log := zerolog.New(io.Discard)
+	cfg := &config.Config{
+		BackendURL:     srv.URL,
+		PipelineAuth:   "test-token",
+		MaxRetries:     0,
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     time.Millisecond,
+		BackoffFactor:  1,
+		RequestTimeout: time.Second,
+	}
+	var got []string
+	tt := &TriggerTask{
+		Client:   pipeline.NewClient(cfg, log),
+		Endpoint: "/v1/internal/pipelines/live-stats",
+		Log:      log,
+		Then:     func(answer string) { got = append(got, answer) },
+	}
+	if err := tt.Run(context.Background()); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	if err := tt.Run(context.Background()); err == nil {
+		t.Fatal("second run: want the 500 to fail")
+	}
+	if len(got) != 1 || !strings.Contains(got[0], `"sheet":{"game_date":"2026-12-11"}`) {
+		t.Fatalf("Then got %q", got)
+	}
+}

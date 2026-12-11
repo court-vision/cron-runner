@@ -14,6 +14,7 @@ import (
 	"cron-runner/internal/reporter"
 	"cron-runner/internal/scheduler"
 	"cron-runner/internal/server"
+	"cron-runner/internal/wire"
 )
 
 func main() {
@@ -50,7 +51,20 @@ func main() {
 	} else {
 		log.Warn().Str("event", "api_jobs_off").Msg("BACKEND_INTERNAL_URL is not set: the dime-events and late-scratch jobs are not registered")
 	}
-	for _, def := range jobs.RegisterAll(client, jobs.Targets{Features: features, API: api}, rep, log) {
+	// The live wire: each live-stats answer's sheet goes on to it, off the
+	// job's path (the forwarder sends; the job only hands it over).
+	wireCtx, stopWire := context.WithCancel(context.Background())
+	defer stopWire()
+	var toWire func(string)
+	if cfg.LiveWireURL != "" && cfg.LiveWireToken != "" {
+		fwd := wire.NewForwarder(cfg.LiveWireURL, cfg.LiveWireToken, log)
+		go fwd.Run(wireCtx)
+		toWire = fwd.Offer
+	} else {
+		log.Warn().Str("event", "live_wire_off").Msg("LIVE_WIRE_URL and LIVE_WIRE_TOKEN are not both set: live sheets are not sent to the live wire")
+	}
+	targets := jobs.Targets{Features: features, API: api, Wire: toWire}
+	for _, def := range jobs.RegisterAll(client, targets, rep, log) {
 		if err := sched.Register(def); err != nil {
 			log.Fatal().Err(err).Str("job", def.Name).Msg("failed to register job")
 		}

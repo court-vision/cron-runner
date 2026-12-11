@@ -33,6 +33,12 @@ type Config struct {
 	// wait in ops.events.
 	APIURL string
 
+	// The live wire (cmd/live-wire), which streams live stats to browsers:
+	// each live-stats answer's sheet is sent to it. Optional: without both the
+	// URL and the token the sheets go nowhere.
+	LiveWireURL   string
+	LiveWireToken string
+
 	// Retry settings (used by pipeline client for all requests)
 	MaxRetries     int
 	InitialBackoff time.Duration
@@ -68,6 +74,8 @@ func Load() (*Config, error) {
 		FeaturesURL:         os.Getenv("FEATURES_SERVER_ENDPOINT"),
 		FeaturesToken:       os.Getenv("FEATURES_TOKEN"),
 		APIURL:              os.Getenv("BACKEND_INTERNAL_URL"),
+		LiveWireURL:         os.Getenv("LIVE_WIRE_URL"),
+		LiveWireToken:       os.Getenv("LIVE_WIRE_TOKEN"),
 		MaxRetries:          getEnvIntOrDefault("MAX_RETRIES", 3),
 		InitialBackoff:      getEnvDurationOrDefault("INITIAL_BACKOFF", 2*time.Second),
 		MaxBackoff:          getEnvDurationOrDefault("MAX_BACKOFF", 30*time.Second),

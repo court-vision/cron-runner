@@ -44,7 +44,10 @@ import (
 //	               until 15 min before the first tip. NBA's box score files move
 //	               every 10 s or faster, so a shorter tick would mostly re-read
 //	               the same file; a run that outlasts its tick skips the next
-//	               one (Singleton).
+//	               one (Singleton). Each answer carries the night's sheet
+//	               (every game's score, every player's line), which goes on to
+//	               the live wire (LIVE_WIRE_URL, internal/wire) for the
+//	               browsers' streams; the job never waits for the wire.
 //	post-game      Game logs, season/rolling/advanced stats, ownership, matchup
 //	               scores, schedule. The endpoint runs only inside a window that
 //	               opens 150 min after the latest tip and lasts 210 min, once all
@@ -196,6 +199,9 @@ const lateScratchTimeout = 10 * time.Minute
 type Targets struct {
 	Features *pipeline.Client // the features service (the pricing engine)
 	API      *pipeline.Client // the backend API
+	// Wire gets each live-stats answer, for the live wire (internal/wire's
+	// Forwarder.Offer). Nil: the answers go nowhere.
+	Wire func(answer string)
 }
 
 // RegisterAll returns all scheduled job definitions.
@@ -219,6 +225,11 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	// The news tick answers once its reads are stored, which can take most of the
 	// job's four minutes: its requests get that long (not REQUEST_TIMEOUT), and a
 	// tick whose pipeline failed is reported failed though it answered 200.
+	// Each live run's answer carries the night as the run left it; the live
+	// wire streams it to browsers.
+	live := trigger("live-stats", "/v1/internal/pipelines/live-stats")
+	live.Then = targets.Wire
+
 	news := trigger("news", "/v1/internal/pipelines/news")
 	news.Client = client.WithRequestTimeout(newsTimeout)
 	news.CheckStatus = true
@@ -236,7 +247,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 			Schedule:    "*/15 * 16-23,0-7 * * *",
 			WithSeconds: true,
 			Singleton:   true,
-			Task:        trigger("live-stats", "/v1/internal/pipelines/live-stats"),
+			Task:        live,
 		},
 		{
 			Name:      "post-game",

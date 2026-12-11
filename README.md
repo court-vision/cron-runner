@@ -42,8 +42,11 @@ cron-runner/
 │   ├── retry/retry.go         # Exponential backoff with Retry-After support
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
+│   ├── wire/                  # The live wire: sheet diffs, the stream hub and server, and cron-runner's forwarder
 │   └── logger/logger.go       # zerolog setup (JSON or console)
+├── cmd/live-wire/main.go      # The live wire's own binary (a second Railway service, Dockerfile.wire)
 ├── Dockerfile
+├── Dockerfile.wire
 ├── .env.example               # Local defaults; copy to .env
 ├── go.mod
 └── go.sum
@@ -143,6 +146,8 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 | `FEATURES_SERVER_ENDPOINT` | no | — | Origin of the **features** service (the pricing engine), for `engine-rerun`. The backend's variable of the same name. Unset: that job is not registered. |
 | `FEATURES_TOKEN` | no | — | Bearer token for the features service; the backend's variable of the same name. |
 | `BACKEND_INTERNAL_URL` | no | — | Origin of the **backend API**, for `dime-events` and `late-scratch` (sent `PIPELINE_API_TOKEN`). The data-platform's variable of the same name. Unset: those jobs are not registered. |
+| `LIVE_WIRE_URL` | no | — | Origin of the **live wire** (see **The live wire**), on Railway's private network. Each live-stats answer's sheet is sent to `$LIVE_WIRE_URL/v1/sheet`. Unset (or no token): the sheets go nowhere. |
+| `LIVE_WIRE_TOKEN` | no | — | Bearer token for the live wire; a reference to the wire's variable of the same name. |
 | `MAX_RETRIES` | no | `3` | Retries per trigger on network errors, `429`, and `5xx`. |
 | `INITIAL_BACKOFF` | no | `2s` | First retry delay. |
 | `MAX_BACKOFF` | no | `30s` | Ceiling for exponential backoff. |
@@ -280,6 +285,42 @@ One service, built from `Dockerfile`, always on (this is **not** a Railway cron-
 - Alerts: none from this service — see **Alerting**. Configure the project webhook for crashed/failed deploys.
 - Restart policy: always. On `SIGTERM` the scheduler stops accepting ticks, in-flight runs get `DRAIN_TIMEOUT` to finish, then the HTTP server closes.
 - A redeploy mid-window is safe: any tick lost during the restart is covered by the next one, and the endpoints dedup on their side. Events written during the restart are sent when the listener reconnects.
+
+## The live wire
+
+The live wire streams live stats to the browsers that have the app open, as server-sent events. It is a second binary in this repo (`cmd/live-wire`, code in `internal/wire`) and its own Railway service, so the job runner never holds browser connections.
+
+```
+ live-stats tick (15 s) ──► data-platform run ──answer carries the sheet──► cron-runner
+                                                                              │ POST /v1/sheet (private network, token)
+                                                                              ▼
+                                         browsers ◄── GET /v1/live/stream ── live wire (holds the night's last sheet)
+```
+
+The writer's own answer is the push: the data-platform answers each live run with the night as the run left it (every game's newest score snapshot, every player's line), cron-runner hands that sheet to the wire after the run (`TriggerTask.Then`; the job never waits for the wire, and a newer sheet replaces one not yet sent), and the wire sends every open stream what changed. Nothing watches a table, and the wire polls nothing.
+
+A stream (`GET /v1/live/stream`, public, read only: the same data `GET /v1/live/players/today` serves) gets:
+
+| Event | When | Data |
+|---|---|---|
+| `snapshot` | on connect, and when the night changes (a new date, or a game or line gone) | the whole sheet: `game_date`, `written_at`, `games`, `lines` |
+| `lines` | after a run that changed something | the same shape, only the games and lines that changed (whole) |
+| `final` | a game whose status went to 3 on that run | `game_date`, `game_id` |
+
+plus `retry: 2000` when it opens, a `: ping` comment every 20 s, and an end after about 10 minutes (Railway closes a request at 15), after which the browser reconnects on its own and starts again from a snapshot. Only the app's pages may open one (`LIVE_WIRE_ORIGINS`); a request with no `Origin` is served. A stream that falls 16 events behind is cut, and one address holds at most 8 streams.
+
+| Wire variable | Default | Description |
+|---|---|---|
+| `LIVE_WIRE_TOKEN` | required | What cron-runner sends with each sheet. |
+| `PORT` | `8083` | Railway injects it. |
+| `LIVE_WIRE_ORIGINS` | `https://www.courtvision.dev,https://courtvision.dev,http://localhost:3000` | Pages allowed to open a stream. |
+| `LIVE_WIRE_MAX_STREAMS` / `LIVE_WIRE_MAX_PER_ADDR` | `2000` / `8` | Caps (503 / 429 past them, with `Retry-After`). |
+| `LIVE_WIRE_BUFFER` | `16` | Events a stream may fall behind before it is cut. |
+| `LIVE_WIRE_HEARTBEAT` / `LIVE_WIRE_STREAM_LIFE` | `20s` / `10m` | |
+
+The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival). cron-runner logs `live_wire_forward_failed` when a sheet does not get through.
+
+Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.wire`, `LIVE_WIRE_TOKEN` set, a public domain; on cron-runner's service, `LIVE_WIRE_URL` (the wire's private URL, `http://<service>.railway.internal:<port>`) and `LIVE_WIRE_TOKEN` (a reference to the wire's). Run it locally with `LIVE_WIRE_TOKEN=dev go run ./cmd/live-wire`.
 
 ## Logging
 
