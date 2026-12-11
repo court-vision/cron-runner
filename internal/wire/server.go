@@ -35,7 +35,7 @@ type Server struct {
 	heartbeat time.Duration
 	life      time.Duration
 	log       zerolog.Logger
-	now       func() time.Time
+	now       func() time.Time // a sheet's arrival, for lag_ms
 }
 
 // NewServer makes the wire's server over hub.
@@ -119,7 +119,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 
 	rc := http.NewResponseController(w)
 	write := func(b []byte) error {
-		_ = rc.SetWriteDeadline(s.now().Add(writeWait)) // not every writer has one
+		// The socket's deadline is on the real clock (s.now is for the lag only).
+		_ = rc.SetWriteDeadline(time.Now().Add(writeWait)) // not every writer has one
 		if _, err := w.Write(b); err != nil {
 			return err
 		}
