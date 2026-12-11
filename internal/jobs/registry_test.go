@@ -65,7 +65,7 @@ var expected = []struct {
 	{"analyst", "30 10,15 * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/analyst?if_due=true"},
 	{"dime-events", "", false, true, 2 * time.Minute, "/v1/internal/jobs/events/dime"},
 	{"late-scratch", "", false, true, 10 * time.Minute, "/v1/internal/jobs/events/late-scratch"},
-	{"engine-rerun", "", false, true, 2 * time.Minute, "/v1/rerun"},
+	{"engine-rerun", "5 7,8 * * *", false, true, 2 * time.Minute, "/v1/rerun"},
 }
 
 // requestTimeouts are the jobs whose requests may run longer than REQUEST_TIMEOUT
@@ -255,7 +255,7 @@ var eventJobs = map[string][]string{
 	"late-scratch":   {"verdict.reaction"},
 	"engine-rerun": {
 		"post_game.finished", "verdict.changed", "note.changed",
-		"schedule.changed", "player_team.changed", "projections.stored",
+		"schedule.changed", "player_team.changed", "projections.stored", "box_scores.stored",
 	},
 }
 
