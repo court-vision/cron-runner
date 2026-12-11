@@ -65,12 +65,16 @@ import (
 //	               (7 AM EDT / 6 AM EST). The endpoint no-ops outside the
 //	               Aug 15–Oct 31 draft-prep window and while the public league
 //	               has not rolled to the target season.
-//	scheduled-pickups  The executor tick for usr.scheduled_pickups: the endpoint
-//	               asks the backend to attempt every due pickup and emails each
-//	               outcome. Every minute, all day — a pickup is due at the previous
-//	               day's first tip-off (from noon ET on) or at the 02:00 ET
-//	               rollover, with retries in between. An idle tick is one EXISTS
-//	               query on the data-platform side.
+//	scheduled-pickups  The executor tick for usr.scheduled_pickups: the backend
+//	               attempts every due pickup and stream lane decision and emails
+//	               each owner the outcome. Every minute, all day: a pickup is due
+//	               at the previous day's first tip-off (from noon ET on) or at the
+//	               02:00 ET rollover, with retries in between. An idle tick is one
+//	               EXISTS query. POST /v1/internal/jobs/pickups/run on the backend
+//	               API; its request gets 150 s (a few ESPN calls per row, then the
+//	               emails). Registered only when BACKEND_INTERNAL_URL is set.
+//	               (Until step 3 it asked the data platform, which called the
+//	               backend and sent the emails.)
 //	availability   Injury lists and pre-tip box scores → nba.availability_reports
 //	               and the per-game verdicts in nba.player_availability. Every
 //	               2 minutes, all day: the endpoint decides from the clock and
@@ -78,12 +82,14 @@ import (
 //	               10 min and every tick in the 90 min before a tip, ESPN fantasy
 //	               every 15 min on a game day, each box score in the 35 min
 //	               before its tip). Its slots assume even minutes, so keep */2.
-//	dime-checkins  Dime's check-ins, in shadow: the endpoint asks the backend to
-//	               start the check-ins that are due on each team Dime runs on
-//	               (the morning one from 09:00 ET, pre-lock from 45 min before
-//	               the first tip, the night follow-up from 06:00 ET). Every 15
-//	               minutes, all day; an idle tick is one EXISTS query on the
-//	               data-platform side, and the turns run on in the backend.
+//	dime-checkins  Dime's check-ins: the backend starts the check-ins that are
+//	               due on each team Dime runs on (the morning one from 09:00 ET,
+//	               pre-lock from 45 min before the first tip, the night follow-up
+//	               from 06:00 ET). Every 15 minutes, all day; an idle tick is a
+//	               query or two, and the turns run on in the backend after it
+//	               answers. POST /v1/internal/jobs/checkins/run on the backend API.
+//	               Registered only when BACKEND_INTERNAL_URL is set. (Until step 3
+//	               through the data platform.)
 //	news           The news feed: ESPN's injury notes, Rotowire and a third of the
 //	               ESPN per-player watch set every tick, RealGM one tick in three,
 //	               into nba.news_items; new items about rostered players go to
@@ -154,12 +160,21 @@ import (
 //	               BACKEND_INTERNAL_URL is set. (Until step 2 the availability
 //	               run posted each change and sent the emails itself.)
 //	dime-asks      What users asked Dime to do at a time ("at 6:30 tonight, check
-//	               whether he plays"): the endpoint asks the backend to start each
-//	               ask that is due, once, as a check-in of its own (one Dime turn
-//	               on the check-ins budget). Every minute, all day: an ask is saved
-//	               to the minute, so it starts in its minute. An idle tick is one
-//	               EXISTS query on the data-platform side, and the turns run on in
-//	               the backend.
+//	               whether he plays"): the backend starts each ask that is due,
+//	               once, as a check-in of its own (one Dime turn on the check-ins
+//	               budget). Every minute, all day: an ask is saved to the minute,
+//	               so it starts in its minute. An idle tick is two queries, and the
+//	               turns run on in the backend after it answers. POST
+//	               /v1/internal/jobs/asks/run on the backend API. Registered only
+//	               when BACKEND_INTERNAL_URL is set. (Until step 3 through the data
+//	               platform.)
+//	question-retention  The 90-day redaction of AI question text: the backend
+//	               nulls the text and context of every question past 90 days.
+//	               Daily 09:20 UTC. POST /v1/internal/jobs/ai/questions/redact on
+//	               the backend API, which answers 500 when the sweep failed (the
+//	               next day's tries again). Registered only when
+//	               BACKEND_INTERNAL_URL is set. (Until step 3 each API worker ran
+//	               it in a loop of its own.)
 
 // newsTimeout bounds a news tick, its request included: under the 5-minute
 // schedule, so a tick never runs into the next.
@@ -189,6 +204,18 @@ var lateScratches = []string{"verdict.reaction"}
 
 // boardsStored are the morning's boards written to nba.daily_rankings (0067).
 var boardsStored = []string{"boards.stored"}
+
+// pickupsTimeout bounds one scheduled-pickups call: a few ESPN calls for each
+// row it takes (four at most), then the emails. A run that outlasts its minute
+// skips the next tick (Singleton).
+const pickupsTimeout = 150 * time.Second
+
+// dimeTimeout bounds the calls that start Dime's turns (check-ins, asks): they
+// answer once the turns are started, which run on in the backend.
+const dimeTimeout = 45 * time.Second
+
+// retentionTimeout bounds the daily question-retention sweep (one UPDATE).
+const retentionTimeout = 90 * time.Second
 
 // lateScratchTimeout bounds one late-scratch call: each change reads (and at act
 // may write) the board of every team at notify or act, a minute at worst each.
@@ -278,25 +305,11 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 			Task:      trigger("preseason-market", "/v1/internal/pipelines/preseason-market"),
 		},
 		{
-			Name:      "scheduled-pickups",
-			Schedule:  "* * * * *", // every minute; the endpoint no-ops unless a pickup is due
-			Singleton: true,
-			Timeout:   2 * time.Minute,
-			Task:      trigger("scheduled-pickups", "/v1/internal/pipelines/scheduled-pickups"),
-		},
-		{
 			Name:      "availability",
 			Schedule:  "*/2 * * * *", // every even minute; the endpoint no-ops unless a source is due
 			Singleton: true,
 			Timeout:   2 * time.Minute,
 			Task:      trigger("availability", "/v1/internal/pipelines/availability"),
-		},
-		{
-			Name:      "dime-checkins",
-			Schedule:  "*/15 * * * *", // every quarter hour; the endpoint no-ops unless a team is switched on
-			Singleton: true,
-			Timeout:   2 * time.Minute,
-			Task:      trigger("dime-checkins", "/v1/internal/pipelines/dime-checkins"),
 		},
 		{
 			Name:      "news",
@@ -312,13 +325,6 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 			Singleton: true,
 			Timeout:   5 * time.Minute,
 			Task:      trigger("daily-rankings", "/v1/internal/pipelines/daily-rankings"),
-		},
-		{
-			Name:      "dime-asks",
-			Schedule:  "* * * * *", // every minute; the endpoint no-ops unless an ask is due
-			Singleton: true,
-			Timeout:   2 * time.Minute,
-			Task:      trigger("dime-asks", "/v1/internal/pipelines/dime-asks"),
 		},
 	}
 
@@ -346,6 +352,44 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	)
 
 	if targets.API != nil {
+		// The backend's clock jobs (step 3): cron-runner calls the backend straight,
+		// and each endpoint looks for work itself.
+		api := func(name, endpoint string, timeout time.Duration) *task.TriggerTask {
+			t := trigger(name, endpoint)
+			t.Client = targets.API.WithRequestTimeout(timeout)
+			return t
+		}
+		defs = append(defs,
+			scheduler.JobDef{
+				Name:      "scheduled-pickups",
+				Schedule:  "* * * * *", // every minute; the endpoint ends at one query unless a pickup is due
+				Singleton: true,
+				Timeout:   pickupsTimeout + 30*time.Second,
+				Task:      api("scheduled-pickups", "/v1/internal/jobs/pickups/run", pickupsTimeout),
+			},
+			scheduler.JobDef{
+				Name:      "dime-checkins",
+				Schedule:  "*/15 * * * *", // every quarter hour; the endpoint starts nothing unless a check-in is due
+				Singleton: true,
+				Timeout:   2 * time.Minute,
+				Task:      api("dime-checkins", "/v1/internal/jobs/checkins/run", dimeTimeout),
+			},
+			scheduler.JobDef{
+				Name:      "dime-asks",
+				Schedule:  "* * * * *", // every minute; the endpoint starts nothing unless an ask is due
+				Singleton: true,
+				Timeout:   2 * time.Minute,
+				Task:      api("dime-asks", "/v1/internal/jobs/asks/run", dimeTimeout),
+			},
+			scheduler.JobDef{
+				Name:      "question-retention",
+				Schedule:  "20 9 * * *", // daily 09:20 UTC
+				Singleton: true,
+				Timeout:   2 * time.Minute,
+				Task:      api("question-retention", "/v1/internal/jobs/ai/questions/redact", retentionTimeout),
+			},
+		)
+
 		dime := trigger("dime-events", "/v1/internal/jobs/events/dime")
 		dime.Client = targets.API
 		late := trigger("late-scratch", "/v1/internal/jobs/events/late-scratch")

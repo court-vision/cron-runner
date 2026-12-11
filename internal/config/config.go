@@ -27,10 +27,11 @@ type Config struct {
 	FeaturesToken string
 
 	// The backend API (BACKEND_URL above is the data platform, by history), for
-	// the event jobs that call it: Dime's events and the late-scratch swap. The
-	// data platform's name for it, BACKEND_INTERNAL_URL, and the same pipeline
-	// token. Optional: without it those jobs are not registered and their events
-	// wait in ops.events.
+	// the jobs that call it: the scheduled pickups, Dime's check-ins, asks and
+	// events, the late-scratch swap and the question retention sweep. The data
+	// platform's name for it, BACKEND_INTERNAL_URL, and the same pipeline token.
+	// Optional: without it those jobs are not registered (their events wait in
+	// ops.events), and nothing makes the pickups or starts Dime's turns.
 	APIURL string
 
 	// The live wire (cmd/live-wire), which streams live stats to browsers:
