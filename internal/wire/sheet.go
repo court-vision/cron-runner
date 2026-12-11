@@ -84,7 +84,8 @@ func status(g Item) int {
 const Final = 3
 
 // ParseSheet reads a sheet as the data-platform sends it and checks that every
-// game and line can be told apart.
+// game and line can be told apart: each has its ids, and none is there twice
+// (Diff keys them, so a twin would hide a change or a row gone).
 func ParseSheet(body []byte) (*Sheet, error) {
 	var s Sheet
 	if err := json.Unmarshal(body, &s); err != nil {
@@ -93,15 +94,27 @@ func ParseSheet(body []byte) (*Sheet, error) {
 	if s.GameDate == "" {
 		return nil, errors.New("sheet has no game_date")
 	}
+	games := make(map[string]bool, len(s.Games))
 	for _, g := range s.Games {
 		if len(g["game_id"]) == 0 {
 			return nil, errors.New("a game has no game_id")
 		}
+		k := gameKey(g)
+		if games[k] {
+			return nil, fmt.Errorf("game %s is on the sheet twice", k)
+		}
+		games[k] = true
 	}
+	lines := make(map[string]bool, len(s.Lines))
 	for _, l := range s.Lines {
 		if len(l["game_id"]) == 0 || len(l["player_id"]) == 0 {
 			return nil, errors.New("a line has no game_id or player_id")
 		}
+		k := lineKey(l)
+		if lines[k] {
+			return nil, fmt.Errorf("line %s is on the sheet twice", k)
+		}
+		lines[k] = true
 	}
 	return &s, nil
 }
@@ -111,9 +124,9 @@ type Change struct {
 	// Snapshot: the whole sheet goes out. The first sheet, a new night, or a
 	// game or line gone (the rare case of a row deleted) are not worth a diff.
 	Snapshot bool
-	Games    []Item   // games new or changed, whole
-	Lines    []Item   // lines new or changed, whole
-	Finals   []string // ids of games that went final on this sheet
+	Games    []Item   // games new or changed, whole (none on a snapshot)
+	Lines    []Item   // lines new or changed, whole (none on a snapshot)
+	Finals   []string // ids of games that went final on this sheet, snapshot or not
 }
 
 // Empty reports whether the sheet changed nothing.
@@ -149,7 +162,7 @@ func Diff(prev, next *Sheet) Change {
 		}
 	}
 	if seen < len(games) {
-		return Change{Snapshot: true}
+		return Change{Snapshot: true, Finals: c.Finals}
 	}
 	lines := make(map[string]Item, len(prev.Lines))
 	for _, l := range prev.Lines {
@@ -166,7 +179,7 @@ func Diff(prev, next *Sheet) Change {
 		}
 	}
 	if seen < len(lines) {
-		return Change{Snapshot: true}
+		return Change{Snapshot: true, Finals: c.Finals}
 	}
 	return c
 }

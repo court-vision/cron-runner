@@ -145,6 +145,39 @@ func TestTheCaps(t *testing.T) {
 	if s := h.Status(); s.Streams != 0 || s.Addresses != 0 {
 		t.Fatalf("after CloseAll: %+v", s)
 	}
+	if st, _, err := h.join("1.2.3.4"); err != ErrClosed || st != nil {
+		t.Fatalf("a join while shutting down: %v", err)
+	}
+	if s := h.Status(); s.Streams != 0 || s.Addresses != 0 {
+		t.Fatalf("a refused join took a place: %+v", s)
+	}
+}
+
+func TestASnapshotRunStillSendsItsFinals(t *testing.T) {
+	h := NewHub(10, 10, 4)
+	publish(t, h, night)
+	st, _, _ := h.join("1.2.3.4")
+
+	// The game ends and, in the same run, the not-yet-tipped game's row goes.
+	final := strings.Replace(night, `"period": 3, "game_clock": "PT08M12.00S", "game_status": 2,`, `"period": 4, "game_clock": "", "game_status": 3,`, 1)
+	s, err := ParseSheet(compact(t, final))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Games = s.Games[:1]
+	body, _ := json.Marshal(s)
+	p := h.Publish(s, body)
+	if p.Kind() != "snapshot" || len(p.Change.Finals) != 1 {
+		t.Fatalf("snapshot with a final: %+v", p)
+	}
+	frames := queued(st)
+	if len(frames) != 2 || !strings.HasPrefix(frames[0], "id: 2\nevent: snapshot\n") ||
+		frames[1] != "id: 3\nevent: final\ndata: {\"game_date\":\"2026-12-11\",\"game_id\":\"0022600400\"}\n\n" {
+		t.Fatalf("want the snapshot then the final, got %q", frames)
+	}
+	if p.Bytes != len(frames[0])+len(frames[1]) {
+		t.Fatalf("bytes %d, frames %d", p.Bytes, len(frames[0])+len(frames[1]))
+	}
 }
 
 func TestStatusShowsTheHeldSheet(t *testing.T) {

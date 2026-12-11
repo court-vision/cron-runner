@@ -20,6 +20,7 @@ type Hub struct {
 	seq      uint64 // the last event id sent
 	streams  map[*stream]struct{}
 	perAddr  map[string]int
+	closed   bool // CloseAll ran: the wire is shutting down and takes no stream
 
 	maxPerAddr int
 	maxStreams int
@@ -42,6 +43,8 @@ var (
 	ErrTooMany = errors.New("too many streams from this address")
 	// ErrFull: the wire holds as many streams as it takes.
 	ErrFull = errors.New("the wire is full")
+	// ErrClosed: the wire is shutting down (the browser retries, onto the next one).
+	ErrClosed = errors.New("the wire is shutting down")
 )
 
 // NewHub makes a hub that takes up to maxStreams streams, maxPerAddr from one
@@ -77,6 +80,9 @@ func frame(id uint64, event string, data []byte) []byte {
 func (h *Hub) join(addr string) (*stream, []byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return nil, nil, ErrClosed
+	}
 	if len(h.streams) >= h.maxStreams {
 		return nil, nil, ErrFull
 	}
@@ -156,28 +162,29 @@ func (h *Hub) Publish(s *Sheet, compact []byte) Published {
 		return out
 	}
 	var frames [][]byte
-	if change.Snapshot {
+	switch {
+	case change.Snapshot:
 		h.seq++
 		frames = append(frames, frame(h.seq, "snapshot", compact))
-	} else {
-		if len(change.Games) > 0 || len(change.Lines) > 0 {
-			data, _ := json.Marshal(struct {
-				GameDate  string  `json:"game_date"`
-				WrittenAt *string `json:"written_at"`
-				Games     []Item  `json:"games"`
-				Lines     []Item  `json:"lines"`
-			}{s.GameDate, s.WrittenAt, nonNil(change.Games), nonNil(change.Lines)})
-			h.seq++
-			frames = append(frames, frame(h.seq, "lines", data))
-		}
-		for _, id := range change.Finals {
-			data, _ := json.Marshal(struct {
-				GameDate string `json:"game_date"`
-				GameID   string `json:"game_id"`
-			}{s.GameDate, id})
-			h.seq++
-			frames = append(frames, frame(h.seq, "final", data))
-		}
+	case len(change.Games) > 0 || len(change.Lines) > 0:
+		data, _ := json.Marshal(struct {
+			GameDate  string  `json:"game_date"`
+			WrittenAt *string `json:"written_at"`
+			Games     []Item  `json:"games"`
+			Lines     []Item  `json:"lines"`
+		}{s.GameDate, s.WrittenAt, nonNil(change.Games), nonNil(change.Lines)})
+		h.seq++
+		frames = append(frames, frame(h.seq, "lines", data))
+	}
+	// A game that went final says so after the sheet that shows it, snapshot
+	// or lines, so a browser's "game over" never comes before its last line.
+	for _, id := range change.Finals {
+		data, _ := json.Marshal(struct {
+			GameDate string `json:"game_date"`
+			GameID   string `json:"game_id"`
+		}{s.GameDate, id})
+		h.seq++
+		frames = append(frames, frame(h.seq, "final", data))
 	}
 	for _, f := range frames {
 		out.Bytes += len(f)
@@ -193,11 +200,12 @@ func nonNil(items []Item) []Item {
 	return items
 }
 
-// CloseAll ends every stream (the wire is shutting down: browsers reconnect
-// to the next one).
+// CloseAll ends every stream and takes no new one (the wire is shutting down:
+// browsers reconnect to the next one).
 func (h *Hub) CloseAll() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.closed = true
 	for st := range h.streams {
 		h.remove(st)
 	}

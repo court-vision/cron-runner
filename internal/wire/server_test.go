@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -220,6 +221,57 @@ func TestShuttingDownEndsTheStreams(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestNoStreamOpensWhileShuttingDown(t *testing.T) {
+	w := newWire(t, nil)
+	w.hub.CloseAll()
+	resp, _ := w.open(t, "")
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("a stream after CloseAll: %d", resp.StatusCode)
+	}
+	if s := w.hub.Status(); s.Streams != 0 {
+		t.Fatalf("a refused stream took a place: %+v", s)
+	}
+}
+
+// A GET that says it has a body is answered at once and its connection shut,
+// without waiting for the body or holding a stream.
+func TestAGetWithABodyIsRefusedAtOnce(t *testing.T) {
+	w := newWire(t, nil)
+	for name, head := range map[string]string{
+		"content-length": "Content-Length: 100\r\n\r\nx",
+		"chunked":        "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n",
+	} {
+		conn, err := net.Dial("tcp", w.srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.WriteString(conn, "GET /v1/live/stream HTTP/1.1\r\nHost: wire\r\n"+head); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("%s: no answer: %v", name, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !resp.Close {
+			t.Fatalf("%s: %d, close %v", name, resp.StatusCode, resp.Close)
+		}
+		// The server shuts the socket without waiting for the rest of the body.
+		if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("%s: connection still open: %v", name, err)
+		}
+		conn.Close()
+		if s := w.hub.Status(); s.Streams != 0 {
+			t.Fatalf("%s: took a stream: %+v", name, s)
+		}
+	}
+	if resp, _ := w.open(t, ""); resp.StatusCode != http.StatusOK {
+		t.Fatalf("a plain GET after: %d", resp.StatusCode)
 	}
 }
 

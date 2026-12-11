@@ -57,6 +57,29 @@ func NewServer(hub *Hub, cfg Config, log zerolog.Logger) *Server {
 
 // Handler routes the wire's requests.
 func (s *Server) Handler() http.Handler {
+	return noBody(s.routes())
+}
+
+// noBody refuses a GET or HEAD that says it carries a body. Go reads such a
+// body only when the handler does, and until it is read the server can't see
+// the browser go: a stream would hold its place, and its address's share,
+// until a write failed. Nothing the wire serves takes one, so it is refused at
+// once, and the connection with it: the read deadline in the past stops the
+// server waiting for the body after the answer, so the socket closes too.
+func noBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			w.Header().Set("Connection", "close")
+			http.Error(w, "a GET takes no body", http.StatusBadRequest)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/live/stream", s.stream)
 	mux.HandleFunc("POST /v1/sheet", s.sheet)
@@ -104,7 +127,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "30")
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
 		return
-	case err != nil:
+	case err != nil: // ErrFull, or ErrClosed while the wire shuts down
 		w.Header().Set("Retry-After", "30")
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return

@@ -58,6 +58,9 @@ func TestParseSheetRefusesWhatCantBeToldApart(t *testing.T) {
 		"game without id":   `{"game_date": "2026-12-11", "games": [{"home_team": "SAS"}]}`,
 		"line without id":   `{"game_date": "2026-12-11", "lines": [{"game_id": "0022600400"}]}`,
 		"line without game": `{"game_date": "2026-12-11", "lines": [{"player_id": 1641705}]}`,
+		"game twice":        `{"game_date": "2026-12-11", "games": [{"game_id": "0022600400"}, {"game_id": "0022600400"}]}`,
+		"line twice": `{"game_date": "2026-12-11", "lines": [{"game_id": "0022600400", "player_id": 1641705},
+			{"game_id": "0022600400", "player_id": 1641705, "fpts": 44}]}`,
 	} {
 		if _, err := ParseSheet([]byte(body)); err == nil {
 			t.Errorf("%s: ParseSheet took it", name)
@@ -148,5 +151,22 @@ func TestSomethingGoneIsASnapshot(t *testing.T) {
 	noLate.Games = noLate.Games[:1]
 	if c := Diff(prev, noLate); !c.Snapshot {
 		t.Fatalf("a game gone: %+v", c)
+	}
+}
+
+// A run that drops a row as a game ends still names the game as final: the
+// snapshot carries the sheet, the final still has to follow it.
+func TestAFinalSurvivesASnapshot(t *testing.T) {
+	prev := mustSheet(t, night)
+	final := edit(t, `"period": 3, "game_clock": "PT08M12.00S", "game_status": 2,`, `"period": 4, "game_clock": "", "game_status": 3,`)
+	noFox := mustSheet(t, final)
+	noFox.Lines = noFox.Lines[:1]
+	if c := Diff(prev, noFox); !c.Snapshot || len(c.Finals) != 1 || c.Finals[0] != "0022600400" || len(c.Games) != 0 {
+		t.Fatalf("a line gone as the game ended: %+v", c)
+	}
+	noLate := mustSheet(t, final)
+	noLate.Games = noLate.Games[:1]
+	if c := Diff(prev, noLate); !c.Snapshot || len(c.Finals) != 1 || c.Finals[0] != "0022600400" {
+		t.Fatalf("a game gone as another ended: %+v", c)
 	}
 }
