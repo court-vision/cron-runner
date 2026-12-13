@@ -1,7 +1,7 @@
 // Package wire is the live wire: live stats pushed to the browsers that have
 // the app open, as server-sent events.
 //
-// The live-stats job (internal/jobs) calls the data-platform every 15 s while
+// The live-stats job (internal/jobs) calls the data-platform every 5 s while
 // games are on. When a run's writes are in, its answer carries the night as the
 // run left it: every game's newest score snapshot and every player's line (the
 // data-platform's services/live_sheet.py). cron-runner hands that sheet to the

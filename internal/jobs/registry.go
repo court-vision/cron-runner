@@ -38,16 +38,19 @@ import (
 //	               opens 150 min before the first tip of the NBA date. Every
 //	               15 min 13:00–01:45 UTC (9 AM–9:45 PM EDT / 8 AM–8:45 PM EST),
 //	               early enough for a noon-ET holiday matinee in either offset.
-//	live-stats     Live box scores → nba.live_player_stats. Every 15 s
-//	               16:00–07:59 UTC (noon–3:59 AM EDT / 11 AM–2:59 AM EST) so late
-//	               West-coast finishes are covered in EST. The endpoint no-ops
-//	               until 15 min before the first tip. NBA's box score files move
-//	               every 10 s or faster, so a shorter tick would mostly re-read
-//	               the same file; a run that outlasts its tick skips the next
-//	               one (Singleton). Each answer carries the night's sheet
-//	               (every game's score, every player's line), which goes on to
-//	               the live wire (LIVE_WIRE_URL, internal/wire) for the
-//	               browsers' streams; the job never waits for the wire.
+//	live-stats     Live box scores → nba.live_player_stats. Every 5 s while a
+//	               game is on, 16:00–07:59 UTC (noon–3:59 AM EDT / 11 AM–2:59 AM
+//	               EST) so late West-coast finishes are covered in EST. The
+//	               endpoint no-ops until 15 min before the first tip and once
+//	               every game is final and stored, and says so (data.quiet):
+//	               the job then rests, asking every 15 s as it did before the
+//	               5 s tick, so only game time is asked for more often. A stat
+//	               waits half a tick for our next read of its box score, 2.5 s
+//	               on average (7.5 s at 15 s); a run that outlasts its tick
+//	               skips the next one (Singleton). Each answer carries the
+//	               night's sheet (every game's score, every player's line),
+//	               which goes on to the live wire (LIVE_WIRE_URL, internal/wire)
+//	               for the browsers' streams; the job never waits for the wire.
 //	post-game      Game logs, season/rolling/advanced stats, ownership, matchup
 //	               scores, schedule. The endpoint runs only inside a window that
 //	               opens 150 min after the latest tip and lasts 210 min, once all
@@ -180,6 +183,13 @@ import (
 // schedule, so a tick never runs into the next.
 const newsTimeout = 4 * time.Minute
 
+// liveQuietEvery is how often live-stats asks while the data-platform answers
+// that no game is on: its cadence before the 5 s tick. The window opens 15 min
+// before the first tip, so a 15 s look still finds every game before it starts,
+// and the hours before and after the games report (nba.cron_job_runs) and read
+// the scoreboard on a day without games no more often than they did.
+const liveQuietEvery = 15 * time.Second
+
 // engineInputs are the event kinds the pricing engine reruns on: every write to
 // a table it reads (the triggers in backend migration 0066), and each final box
 // score the live-stats run writes into the game log (box_scores.stored,
@@ -258,6 +268,9 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	// wire streams it to browsers.
 	live := trigger("live-stats", "/v1/internal/pipelines/live-stats")
 	live.Then = targets.Wire
+	// With no game on, the 5 s tick goes back to every 15 s (liveQuietEvery).
+	live.Quiet = pipeline.Quiet
+	live.QuietEvery = liveQuietEvery
 
 	news := trigger("news", "/v1/internal/pipelines/news")
 	news.Client = client.WithRequestTimeout(newsTimeout)
@@ -273,10 +286,11 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		},
 		{
 			Name:        "live-stats",
-			Schedule:    "*/15 * 16-23,0-7 * * *",
+			Schedule:    "*/5 * 16-23,0-7 * * *",
 			WithSeconds: true,
 			Singleton:   true,
 			Task:        live,
+			Rest:        live.Resting,
 		},
 		{
 			Name:      "post-game",
