@@ -235,3 +235,100 @@ func TestRunThen(t *testing.T) {
 		t.Fatalf("Then got %q", got)
 	}
 }
+
+// TestAQuietAnswerRestsTheJob: after an answer that says no game is on, the
+// ticks before QuietEvery is up rest (the 5 s tick asks every 15 s), the tick
+// due at QuietEvery runs even a little early, and an answer that read box
+// scores, or a run that failed, ends the rest at once.
+func TestAQuietAnswerRestsTheJob(t *testing.T) {
+	var mu sync.Mutex
+	answers := []struct {
+		status int
+		body   string
+	}{
+		{http.StatusOK, `{"status":"success","message":"Games haven't started yet.","data":{"status":"skipped","quiet":true}}`},
+		{http.StatusOK, `{"status":"success","message":"ok","data":{"status":"success","quiet":false}}`},
+		{http.StatusOK, `{"status":"success","message":"All 5 games final and stored","data":{"status":"skipped","quiet":true}}`},
+		{http.StatusInternalServerError, `{"detail":"boom"}`},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		a := answers[0]
+		answers = answers[1:]
+		mu.Unlock()
+		w.WriteHeader(a.status)
+		_, _ = io.WriteString(w, a.body)
+	}))
+	t.Cleanup(srv.Close)
+
+	log := zerolog.New(io.Discard)
+	cfg := &config.Config{
+		BackendURL: srv.URL, PipelineAuth: "test-token", MaxRetries: 0,
+		InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond, BackoffFactor: 1,
+		RequestTimeout: time.Second,
+	}
+	tt := &TriggerTask{
+		Client:     pipeline.NewClient(cfg, log),
+		Endpoint:   "/v1/internal/pipelines/live-stats",
+		Log:        log,
+		Quiet:      pipeline.Quiet,
+		QuietEvery: 15 * time.Second,
+	}
+	if tt.Resting(time.Now()) {
+		t.Fatal("a job that has not run yet rests")
+	}
+
+	started := time.Now()
+	if err := tt.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, after := range []time.Duration{5 * time.Second, 10 * time.Second, 13 * time.Second} {
+		if !tt.Resting(started.Add(after)) {
+			t.Errorf("%v after a quiet answer: not resting, want the tick passed over", after)
+		}
+	}
+	for _, after := range []time.Duration{14*time.Second + 990*time.Millisecond, 15 * time.Second, 20 * time.Second} {
+		if tt.Resting(started.Add(after)) {
+			t.Errorf("%v after a quiet answer: resting, want the tick run", after)
+		}
+	}
+
+	if err := tt.Run(context.Background()); err != nil { // a run that read box scores
+		t.Fatal(err)
+	}
+	if tt.Resting(time.Now().Add(5 * time.Second)) {
+		t.Error("after an answer that read box scores the job rests, want every tick")
+	}
+
+	if err := tt.Run(context.Background()); err != nil { // quiet again
+		t.Fatal(err)
+	}
+	if !tt.Resting(time.Now().Add(5 * time.Second)) {
+		t.Fatal("a second quiet answer did not rest the job")
+	}
+	if err := tt.Run(context.Background()); err == nil { // a failed run
+		t.Fatal("a 500 succeeded")
+	}
+	if tt.Resting(time.Now().Add(5 * time.Second)) {
+		t.Error("after a failed run the job rests, want the next tick to ask again")
+	}
+}
+
+// TestNoQuietReaderNeverRests: a job without Quiet runs on every tick, whatever
+// its answers say.
+func TestNoQuietReaderNeverRests(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"status":"success","message":"x","data":{"quiet":true}}`)
+	}))
+	t.Cleanup(srv.Close)
+	log := zerolog.New(io.Discard)
+	cfg := &config.Config{BackendURL: srv.URL, PipelineAuth: "t", RequestTimeout: time.Second,
+		InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond, BackoffFactor: 1}
+	tt := &TriggerTask{Client: pipeline.NewClient(cfg, log), Endpoint: "/v1/internal/pipelines/pre-game", Log: log}
+	if err := tt.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if tt.Resting(time.Now().Add(time.Second)) {
+		t.Error("a job with no Quiet reader rests")
+	}
+}

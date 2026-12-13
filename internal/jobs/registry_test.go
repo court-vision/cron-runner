@@ -50,7 +50,7 @@ var expected = []struct {
 	endpoint    string
 }{
 	{"pre-game", "0/15 13-23,0-1 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/pre-game"},
-	{"live-stats", "*/15 * 16-23,0-7 * * *", true, true, 0, "/v1/internal/pipelines/live-stats"},
+	{"live-stats", "*/5 * 16-23,0-7 * * *", true, true, 0, "/v1/internal/pipelines/live-stats"},
 	{"post-game", "0/15 2-13 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/post-game"},
 	{"schedule-sync", "0 12 * * 1", false, true, 5 * time.Minute, "/v1/internal/pipelines/game-start-times?source=cdn"},
 	{"playoffs", "0 6 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/playoffs"},
@@ -196,12 +196,12 @@ func TestScheduleNextFire(t *testing.T) {
 		{"pre-game", utc(2026, time.December, 25, 2, 0, 0), utc(2026, time.December, 25, 13, 0, 0)},
 		{"pre-game", utc(2026, time.December, 25, 23, 50, 0), utc(2026, time.December, 26, 0, 0, 0)},
 		{"pre-game", utc(2026, time.December, 26, 1, 45, 0), utc(2026, time.December, 26, 13, 0, 0)},
-		// live-stats: 15-second cadence, quiet 08:00–15:59 UTC.
-		{"live-stats", utc(2026, time.November, 1, 16, 0, 0), utc(2026, time.November, 1, 16, 0, 15)},
-		{"live-stats", utc(2026, time.November, 1, 16, 0, 15), utc(2026, time.November, 1, 16, 0, 30)},
-		{"live-stats", utc(2026, time.November, 1, 23, 59, 45), utc(2026, time.November, 2, 0, 0, 0)},
-		{"live-stats", utc(2026, time.November, 1, 7, 59, 30), utc(2026, time.November, 1, 7, 59, 45)},
-		{"live-stats", utc(2026, time.November, 1, 7, 59, 45), utc(2026, time.November, 1, 16, 0, 0)},
+		// live-stats: 5-second cadence (resting to 15 s with no game on), off 08:00–15:59 UTC.
+		{"live-stats", utc(2026, time.November, 1, 16, 0, 0), utc(2026, time.November, 1, 16, 0, 5)},
+		{"live-stats", utc(2026, time.November, 1, 16, 0, 5), utc(2026, time.November, 1, 16, 0, 10)},
+		{"live-stats", utc(2026, time.November, 1, 23, 59, 55), utc(2026, time.November, 2, 0, 0, 0)},
+		{"live-stats", utc(2026, time.November, 1, 7, 59, 50), utc(2026, time.November, 1, 7, 59, 55)},
+		{"live-stats", utc(2026, time.November, 1, 7, 59, 55), utc(2026, time.November, 1, 16, 0, 0)},
 		// post-game: 02:00–13:45 UTC.
 		{"post-game", utc(2026, time.November, 1, 1, 50, 0), utc(2026, time.November, 1, 2, 0, 0)},
 		{"post-game", utc(2026, time.November, 1, 13, 45, 0), utc(2026, time.November, 2, 2, 0, 0)},
@@ -353,6 +353,28 @@ func TestOnlyLiveStatsFeedsTheWire(t *testing.T) {
 	for _, def := range RegisterAll(client, Targets{}, rep, log) {
 		if tt, ok := def.Task.(*task.TriggerTask); ok && tt.Then != nil {
 			t.Errorf("%s has a Then with no wire", def.Name)
+		}
+	}
+}
+
+// TestOnlyLiveStatsRests: live-stats rests on a quiet answer (every 15 s with
+// no game on, every 5 s while one is), through its own task; no other job
+// rests.
+func TestOnlyLiveStatsRests(t *testing.T) {
+	for _, def := range testRegistry(t) {
+		tt, _ := def.Task.(*task.TriggerTask)
+		if def.Name != "live-stats" {
+			if def.Rest != nil || (tt != nil && tt.Quiet != nil) {
+				t.Errorf("%s rests", def.Name)
+			}
+			continue
+		}
+		if def.Rest == nil || tt == nil || tt.Quiet == nil || tt.QuietEvery != 15*time.Second {
+			t.Fatalf("live-stats: Rest set %v, quiet every %v; want a rest of 15 s on a quiet answer", def.Rest != nil, tt.QuietEvery)
+		}
+		// Rest is the task's own: a task that has not answered quiet does not rest.
+		if def.Rest(time.Now()) {
+			t.Error("live-stats rests before any answer")
 		}
 	}
 }
