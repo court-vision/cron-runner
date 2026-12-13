@@ -159,8 +159,10 @@ import (
 //	               UTC that start a run a failed one left due. ?if_due=true: the
 //	               endpoint starts it only when the projection and boards are in,
 //	               none is running and none has succeeded today, and answers at
-//	               once (the run takes minutes). (Until step 2 the morning build
-//	               started it, and each later morning tick again.)
+//	               once (the run takes minutes). The analyst's own boards record
+//	               no boards.stored (backend migration 0071), so its run does
+//	               not start it again. (Until step 2 the morning build started
+//	               it, and each later morning tick again.)
 //	dime-events    Dime's event check-ins: a news item stored (news.stored) or a
 //	               late scratch (verdict.reaction, the availability run's own
 //	               record of a verdict change for a game not yet tipped) becomes

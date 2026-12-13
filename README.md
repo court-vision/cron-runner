@@ -108,7 +108,7 @@ A job can also be started by **events**: writes to our own tables, as opposed to
 | `projections.stored` | `nba.player_projections`: a snapshot stored, any source (keys: `sources`, `dates`, `runs`) | `engine-rerun` |
 | `box_scores.stored` | no trigger: the data-platform's live-stats run records it with `ops.emit_event` when it writes a final box score's lines into `nba.player_game_stats` (a re-read that changes nothing records none). Keys: `games`, `dates`, `teams`, `players` | `engine-rerun` |
 | `news.stored` | `nba.news_items`: an item added (keys: `items`) | `news-claims`, `dime-events` |
-| `boards.stored` | `nba.daily_rankings`: a board written or rewritten (keys: `dates`, `sources`) | `analyst` |
+| `boards.stored` | `nba.daily_rankings`: a board written or rewritten (keys: `dates`, `sources`), except the analyst's own boards (it names itself in their transaction, migration 0071), so its run does not start it again | `analyst` |
 | `pickup.due` | `usr.scheduled_pickups`, row by row: a pending pickup is due at the later of its first attempt and its retry or lease (`not_before_at`, `next_attempt_at`); a settled or cancelled one drops its event. Due event (keys: `pickups`) | `scheduled-pickups` |
 | `lane.due` | `usr.stream_lanes`, row by row: an active lane with a next decision is due then (`next_decision_at`, also its lease while a decision runs); a paused or ended one drops its event. Due event (keys: `lanes`) | `scheduled-pickups` |
 | `ask.due` | `usr.ai_asks`, row by row: a waiting ask is due at its time; one started, cancelled or closed drops its event. Due event (keys: `asks`) | `dime-asks` |
