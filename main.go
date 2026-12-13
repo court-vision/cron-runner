@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"sort"
 	"syscall"
 
 	"cron-runner/internal/config"
@@ -94,7 +95,16 @@ func main() {
 		}()
 	} else {
 		close(listenerDone)
-		log.Warn().Msg("events_off: no DATABASE_URL, so jobs that take events run on their clock ticks only")
+		// A job with a clock runs on it alone; one with no clock (scheduled-pickups) does not run at all.
+		var idle []string
+		for _, st := range sched.Statuses() {
+			if st.Schedule == "" && len(st.On) > 0 {
+				idle = append(idle, st.Name)
+			}
+		}
+		sort.Strings(idle)
+		log.Warn().Strs("not_running", idle).
+			Msg("events_off: no DATABASE_URL, so jobs that take events run on their clock ticks only, and those with no clock do not run")
 	}
 
 	go srv.Start()

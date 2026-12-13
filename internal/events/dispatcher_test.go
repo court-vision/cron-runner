@@ -195,6 +195,10 @@ func (f *fakeRunner) callsOf(job string) [][]int64 {
 	return append([][]int64(nil), f.calls[job]...)
 }
 
+// holdForTests is the hold the hold tests use: far longer than the sleeps they make inside it,
+// so a slow scheduler can't end it early.
+const holdForTests = 400 * time.Millisecond
+
 func newTestDispatcher(store Store, runner Runner, jobs map[string][]string) *Dispatcher {
 	d := NewDispatcher(store, runner, jobs, zerolog.New(io.Discard))
 	d.join = 20 * time.Millisecond
@@ -268,6 +272,7 @@ func TestAFailedRunIsSentAgainAfterTheHold(t *testing.T) {
 	store, runner := newMemStore(), newFakeRunner()
 	d := newTestDispatcher(store, runner, map[string][]string{"daily-rankings": {"post_game.finished"}})
 	ctx := context.Background()
+	d.retry = holdForTests
 	defer func() { d.Stop(); d.Wait() }()
 	runner.setFail("daily-rankings", true)
 
@@ -282,7 +287,7 @@ func TestAFailedRunIsSentAgainAfterTheHold(t *testing.T) {
 		t.Fatalf("calls = %v, want none during the hold", calls)
 	}
 	waitFor(t, func() bool { return len(runner.callsOf("daily-rankings")) == 2 }, "the call at the hold's end")
-	if waited := time.Since(start); waited < 60*time.Millisecond {
+	if waited := time.Since(start); waited < holdForTests-50*time.Millisecond {
 		t.Errorf("sent again after %v, want about RetryFailed", waited)
 	}
 	if calls := runner.callsOf("daily-rankings"); calls[1][0] != 1 {
@@ -300,6 +305,7 @@ func TestNotifiesDuringAHoldWaitForItsEnd(t *testing.T) {
 	store, runner := newMemStore(), newFakeRunner()
 	d := newTestDispatcher(store, runner, pickupsJob)
 	ctx := context.Background()
+	d.retry = holdForTests
 	defer func() { d.Stop(); d.Wait() }()
 	runner.setFail("scheduled-pickups", true)
 
@@ -316,7 +322,7 @@ func TestNotifiesDuringAHoldWaitForItsEnd(t *testing.T) {
 	}
 	runner.setFail("scheduled-pickups", false)
 	waitFor(t, func() bool { return len(runner.callsOf("scheduled-pickups")) == 2 }, "the call at the hold's end")
-	if waited := time.Since(start); waited < 60*time.Millisecond {
+	if waited := time.Since(start); waited < holdForTests-50*time.Millisecond {
 		t.Errorf("called again after %v, want about RetryFailed", waited)
 	}
 	if calls := runner.callsOf("scheduled-pickups"); len(calls[1]) != 4 {
@@ -330,6 +336,7 @@ func TestAFlushAskedDuringAFailedCallWaitsForTheHold(t *testing.T) {
 	store, runner := newMemStore(), newFakeRunner()
 	d := newTestDispatcher(store, runner, map[string][]string{"engine": {"verdicts.changed"}})
 	ctx := context.Background()
+	d.retry = holdForTests
 	defer func() { d.Stop(); d.Wait() }()
 	runner.setFail("engine", true)
 	runner.hold = make(chan struct{})
@@ -351,7 +358,7 @@ func TestAFlushAskedDuringAFailedCallWaitsForTheHold(t *testing.T) {
 	runner.setFail("engine", false)
 	signal(t, runner.started, "the call at the hold's end")
 	release(t, runner.hold, "the call at the hold's end")
-	if waited := time.Since(start); waited < 60*time.Millisecond {
+	if waited := time.Since(start); waited < holdForTests-50*time.Millisecond {
 		t.Errorf("called again after %v, want about RetryFailed", waited)
 	}
 	waitFor(t, func() bool { return len(runner.callsOf("engine")) == 2 }, "the second call")
