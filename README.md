@@ -36,7 +36,7 @@ cron-runner/
 │   ├── config/config.go       # Env var loading and validation (global settings only)
 │   ├── jobs/registry.go       # THE job table — one JobDef per scheduled job
 │   ├── scheduler/scheduler.go # gocron wrapper: UTC, singleton mode, per-job timeout, run history, event runs (RunEvents)
-│   ├── events/                # The events listener: LISTEN cv_events, ops.events reads, catch-up, 10-min backstop
+│   ├── events/                # The events listener: LISTEN cv_events, ops.events reads, due timers, catch-up, 10-min backstop
 │   ├── task/                  # Task interface + TriggerTask (fire-and-forget POST) and PollTask (start job, poll to completion)
 │   ├── pipeline/client.go     # HTTP client: TriggerEndpoint, PostEndpoint, FetchEndpoint, TriggerAll (+ retries)
 │   ├── retry/retry.go         # Exponential backoff with Retry-After support
@@ -63,7 +63,7 @@ All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA ga
 | `post-game` | `0/15 2-13 * * *` | every 15 min, 10:00 PM–9:45 AM EDT (9:00 PM–8:45 AM EST) | `/v1/internal/pipelines/post-game` | Only inside a window that opens 150 min after the latest tip and lasts 210 min, and only once every game is Final. Per-pipeline dedup; ESPN-gated pipelines wait for ESPN's scoring period to advance (2:30 AM CST fallback). |
 | `schedule-sync` | `0 12 * * 1` | Mondays 8:00 AM EDT (7:00 AM EST) | `/v1/internal/pipelines/game-start-times?source=cdn` | None on the cron side — an idempotent upsert of future `nba.games` rows (tip-off times, moved/postponed games) from the NBA CDN feed. |
 | `playoffs` | `0 6 * * *` | daily 2:00 AM EDT (1:00 AM EST) | `/v1/internal/pipelines/playoffs` | None on the cron side — upserts `nba.playoff_series` from NBA SeriesStandings. |
-| `scheduled-pickups` | `* * * * *` | every minute, all day | backend API `/v1/internal/jobs/pickups/run` | Ends at one `EXISTS` query unless a scheduled pickup or a stream lane decision is due; then the backend attempts the due rows and emails each owner the outcome. A pickup is due at the previous day's first tip-off or at the 02:00 ET rollover, with retries between. Its request gets 150 s. Registered only when `BACKEND_INTERNAL_URL` is set (until step 3 it went through the data-platform, which sent the emails). |
+| `scheduled-pickups` | events `pickup.due`, `lane.due` only (due events) | when a pending pickup or an active stream lane falls due | backend API `/v1/internal/jobs/pickups/run` | No clock: each pending scheduled pickup holds its attempt time (first attempt, retry or lease) and each active stream lane its next decision as a due event (backend migration 0069), and the job runs a second after one falls due, with the rows named. The backend makes those pickups and lane decisions and emails each owner the outcome; a row named but not due yet goes back on the bus at its time. At most 4 due events a call (each is a few ESPN calls); a burst (the rollover into a day) goes out 4 at a time. Its request gets 150 s. Registered only when `BACKEND_INTERNAL_URL` is set; without `DATABASE_URL` nothing starts it (a hand call with no body still takes every due row). Until step 4 a minute clock asked whether anything was due, about 1,440 calls a day that found nothing; until step 3 it went through the data-platform. |
 | `availability` | `*/2 * * * *` | every even minute, all day | `/v1/internal/pipelines/availability` | No-op (one `nba.games` read) unless a source is due: ESPN's injury list every 10 min and every tick in the 90 min before a tip, ESPN fantasy every 15 min on a game day from 11 AM ET (hourly otherwise), each game's box score in the 35 min before its tip. Writes only what changed to `nba.availability_reports` and the verdicts in `nba.player_availability`. Its slots assume even minutes. |
 | `dime-checkins` | `*/15 * * * *` | every quarter hour, all day | backend API `/v1/internal/jobs/checkins/run` | The backend starts what is due on each team with Dime's check-ins switched on (nothing when none is): the morning check-in from 09:00 ET (the weekly one on a matchup's first day), pre-lock from 45 min before the first tip, the night follow-up from 06:00 ET. In shadow: nothing is sent to ESPN. The turns run on in the backend, so the call answers at once. Registered only when `BACKEND_INTERNAL_URL` is set (until step 3 through the data-platform). |
 | `news` | `*/5 * * * *` | every 5 minutes, all day | `/v1/internal/pipelines/news` | The news feed: ESPN's injury notes, Rotowire's newest items and a third of the ESPN per-player watch set (tracked rosters plus the most-rostered others) every tick, RealGM one tick in three, into `nba.news_items` with the players and teams each is about. New items about players go to the backend for Dime's event check-ins. The data-platform counts ticks in 5-minute slots. |
@@ -79,7 +79,7 @@ All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA ga
 Job-level settings that apply to all of the above:
 
 - **Singleton** — every job runs in `LimitModeReschedule`: if the previous run is still in flight, the new tick is skipped.
-- **Timeout** — every trigger job except `live-stats` cancels its request context after 5 minutes (`availability`, `dime-checkins`, `dime-asks`, `question-retention`, `engine-rerun`, `analyst` and `dime-events` after 2, `scheduled-pickups` after 3, `news` after 4, `late-scratch` after 10). The batch endpoints return immediately and do their work in the background, so this only bites if the data-platform is hung; `availability` and `news` answer when their pipeline finishes, and `scheduled-pickups` when the backend has made the due pickups and sent the emails. Some requests may run past `REQUEST_TIMEOUT`: `scheduled-pickups` 150 s, `dime-checkins` and `dime-asks` 45 s, `question-retention` 90 s, `late-scratch` 9 minutes, and `news` its whole 4 minutes, so a slow tick isn't cancelled and retried while the first still runs, and a tick whose pipeline answered 200 with status `error` is reported as failed.
+- **Timeout** — every trigger job except `live-stats` cancels its request context after 5 minutes (`availability`, `dime-checkins`, `dime-asks`, `question-retention`, `engine-rerun`, `analyst` and `dime-events` after 2, `scheduled-pickups` after 3, `news` after 4, `late-scratch` after 10). The batch endpoints return immediately and do their work in the background, so this only bites if the data-platform is hung; `availability` and `news` answer when their pipeline finishes, and `scheduled-pickups` when the backend has made the pickups named and sent the emails. Some requests may run past `REQUEST_TIMEOUT`: `scheduled-pickups` 150 s, `dime-checkins` and `dime-asks` 45 s, `question-retention` 90 s, `late-scratch` 9 minutes, and `news` its whole 4 minutes, so a slow tick isn't cancelled and retried while the first still runs, and a tick whose pipeline answered 200 with status `error` is reported as failed.
 - **Reporting** — after every run, `TriggerTask` POSTs a `RunReport` (`job_name`, timings, HTTP status, attempts, error, response snippet) to `/v1/internal/cron/job-runs`. The `job_name` is the registry name, which is what the data-platform dashboard keys on.
 
 All of this lives in one file: [`internal/jobs/registry.go`](internal/jobs/registry.go). The table above is asserted by `internal/jobs/registry_test.go`, so a schedule edit has to be made in both places.
@@ -92,6 +92,7 @@ A job can also be started by **events**: writes to our own tables, as opposed to
 - **The listener** ([`internal/events`](internal/events)) holds one `LISTEN cv_events` connection. A notify of a kind some job takes starts that job about 2 s later, so a burst of writes is one call. The call is the job's usual `POST`, with the events in the body: `{"trigger":"event","events":[{"id","kind","keys","at"}]}`. Endpoints stay self-gating and may ignore the body.
 - **Handled, per job.** A run that succeeds records its events in `ops.events_handled` for that job; one event can feed several jobs. What a job is sent is always read from the table (its kinds, not yet handled by it, under 24 h old), so nothing depends on a notify arriving: every event job is caught up at connect (startup, reconnect) and on a 10-minute backstop tick, which also resends the events of a failed run. Events past 14 days are deleted once a day.
 - **One run at a time.** An event run and a clock tick of the same job never overlap: the later one waits.
+- **Due events** (backend migration 0069, the plan's step 4). An event can carry `due_at`, the time it is for: a row whose own time is its trigger (a pickup's attempt time) writes one through `ops.emit_due(kind, keys, due_at)`, which replaces that row's unhandled due event (same kind and keys), and `ops.cancel_due(kind, keys)` drops it when the row is no longer due. Such an event is held until `due_at` passes by the database's clock, then sent like any other, with `due_at` in the body, however late (the 24 h catch-up does not apply). After every flush of a job the listener asks when its next due event falls and sets a timer for a second after it, so nothing polls for due rows; a restart loses none (the connect flush sets the timers again). A call that fails leaves its due events for a minute. Marking a call's events handled skips one the call's own write replaced (a claim moving a pickup's time to its lease's end). A job may cap the events one call carries (`Batch`: `scheduled-pickups` takes 4). Due events are deleted 14 days after their time.
 - **Off without `DATABASE_URL`.** The listener needs Postgres; without it, jobs that also have a clock run on it alone.
 
 | Event kind | Written when | Jobs |
@@ -106,11 +107,13 @@ A job can also be started by **events**: writes to our own tables, as opposed to
 | `box_scores.stored` | no trigger: the data-platform's live-stats run records it with `ops.emit_event` when it writes a final box score's lines into `nba.player_game_stats` (a re-read that changes nothing records none). Keys: `games`, `dates`, `teams`, `players` | `engine-rerun` |
 | `news.stored` | `nba.news_items`: an item added (keys: `items`) | `news-claims`, `dime-events` |
 | `boards.stored` | `nba.daily_rankings`: a board written or rewritten (keys: `dates`, `sources`) | `analyst` |
+| `pickup.due` | `usr.scheduled_pickups`, row by row: a pending pickup is due at the later of its first attempt and its retry or lease (`not_before_at`, `next_attempt_at`); a settled or cancelled one drops its event. Due event (keys: `pickups`) | `scheduled-pickups` |
+| `lane.due` | `usr.stream_lanes`, row by row: an active lane with a next decision is due then (`next_decision_at`, also its lease while a decision runs); a paused or ended one drops its event. Due event (keys: `lanes`) | `scheduled-pickups` |
 | `verdict.reaction` | no trigger: the availability run records it with `ops.emit_event` when a verdict changes to out, doubtful or available for a game not yet tipped (a verdict written the evening before counts on its game's day). Keys: `players`, `dates`, and `changes`, each `{player_id, game_date, verdict, previous_verdict, reason, source, changed_at}` | `dime-events`, `late-scratch` |
 
 Keys are sorted arrays of what the write touched. The same kind and keys from several statements of one transaction (a snapshot stored in batches) is one event.
 
-`GET /status` shows each job's `on` list, `trigger` (`clock` or `event`) on each recent run, and the listener's state under `events`. This is step 1 of the "One trigger runner: cron-runner" plan.
+`GET /status` shows each job's `on` list, `trigger` (`clock` or `event`) on each recent run, and the listener's state under `events`, with `next_due`: when each job with a due event waiting is woken for it. Steps 1 (the bus) and 4 (due events) of the "One trigger runner: cron-runner" plan.
 
 ## Self-gating pattern
 
@@ -221,7 +224,8 @@ Scheduler uptime plus the runtime state of every registered job — `next_run` f
     "since": "2026-11-01T00:00:04Z",
     "last_notify": "2026-11-01T08:52:01Z",
     "notifies": 412,
-    "jobs": ["daily-rankings", "engine-rerun"]
+    "jobs": ["daily-rankings", "engine-rerun", "scheduled-pickups"],
+    "next_due": { "scheduled-pickups": "2026-11-01T23:05:01Z" }
   }
 }
 ```
@@ -267,7 +271,7 @@ For a manual look, `GET /health` says which commit is running and `GET /status` 
 
    `trigger(name, endpoint)` builds a `TriggerTask` that POSTs `$BACKEND_URL` + endpoint (query strings are preserved) and reports the run under `name`. For anything other than a fire-and-forget POST, implement `task.Task` (`Name()` + `Run(ctx) error`) and pass that instead.
 
-   A job started by writes to our own tables takes `On: []string{"<kind>"}` (with or without a `Schedule`); its kind needs a trigger in a backend migration, and a row in `eventJobs` in the registry test and in the **Events** table above.
+   A job started by writes to our own tables takes `On: []string{"<kind>"}` (with or without a `Schedule`); its kind needs a trigger in a backend migration, and a row in `eventJobs` in the registry test and in the **Events** table above. A job that runs at a row's own time takes that row's due kind the same way (its writer calls `ops.emit_due`); set `Batch` when each event is real work.
 
 2. Add a row to the `expected` table in `internal/jobs/registry_test.go`, and ideally a window-edge case in `TestScheduleNextFire`. `go test ./...` then proves the expression parses under gocron with the right seconds flag.
 

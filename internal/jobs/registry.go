@@ -65,16 +65,19 @@ import (
 //	               (7 AM EDT / 6 AM EST). The endpoint no-ops outside the
 //	               Aug 15–Oct 31 draft-prep window and while the public league
 //	               has not rolled to the target season.
-//	scheduled-pickups  The executor tick for usr.scheduled_pickups: the backend
-//	               attempts every due pickup and stream lane decision and emails
-//	               each owner the outcome. Every minute, all day: a pickup is due
-//	               at the previous day's first tip-off (from noon ET on) or at the
-//	               02:00 ET rollover, with retries in between. An idle tick is one
-//	               EXISTS query. POST /v1/internal/jobs/pickups/run on the backend
-//	               API; its request gets 150 s (a few ESPN calls per row, then the
-//	               emails). Registered only when BACKEND_INTERNAL_URL is set.
-//	               (Until step 3 it asked the data platform, which called the
-//	               backend and sent the emails.)
+//	scheduled-pickups  The executor for usr.scheduled_pickups and stream lanes:
+//	               the backend makes the pickups and lane decisions named and
+//	               emails each owner the outcome. Due events only, no clock: each
+//	               pending pickup and active lane holds its own time on the bus
+//	               (pickup.due at its attempt or retry time, lane.due at its next
+//	               decision; backend migration 0069), and the job runs a second
+//	               after one falls due, with at most four in a call (each is a
+//	               few ESPN calls). POST /v1/internal/jobs/pickups/run on the
+//	               backend API; its request gets 150 s, then the emails.
+//	               Registered only when BACKEND_INTERNAL_URL is set; without
+//	               DATABASE_URL nothing starts it. (Until step 3 the data platform
+//	               ran it, until step 4 a minute clock asked whether anything was
+//	               due: about 1,440 calls a day that found nothing.)
 //	availability   Injury lists and pre-tip box scores → nba.availability_reports
 //	               and the per-game verdicts in nba.player_availability. Every
 //	               2 minutes, all day: the endpoint decides from the clock and
@@ -205,11 +208,20 @@ var lateScratches = []string{"verdict.reaction"}
 // boardsStored are the morning's boards written to nba.daily_rankings (0067).
 var boardsStored = []string{"boards.stored"}
 
+// pickupsDue are the due events of the scheduled-pickups executor (backend
+// migration 0069): a pending pickup's attempt time, an active stream lane's next
+// decision. Each names its row ({"pickups":[id]}, {"lanes":[id]}).
+var pickupsDue = []string{"pickup.due", "lane.due"}
+
+// pickupsBatch is the most due events one scheduled-pickups call carries: each
+// is a few ESPN calls. A burst (the rollover into a day) goes out four at a time.
+const pickupsBatch = 4
+
 // pickupsTimeout bounds one scheduled-pickups call: a few ESPN calls for each
-// row it takes (four at most), then the emails. A run that outlasts its minute
-// skips the next tick (Singleton). A call that times out is retried like any
-// network error; the retry finds the rows still leased by the first run and
-// answers ran=false, so the backend's leases are what keep it from acting twice.
+// row it takes (four at most), then the emails. A call that times out is
+// retried like any network error; the retry finds the rows leased by the first
+// run and puts them back on the bus at the lease's end, so the backend's leases
+// are what keep it from acting twice.
 const pickupsTimeout = 150 * time.Second
 
 // dimeTimeout bounds the calls that start Dime's turns (check-ins, asks): they
@@ -354,8 +366,9 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	)
 
 	if targets.API != nil {
-		// The backend's clock jobs (step 3): cron-runner calls the backend straight,
-		// and each endpoint looks for work itself.
+		// The backend's jobs (step 3): cron-runner calls the backend straight. The
+		// pickups executor runs on its rows' due events (step 4); the others still
+		// look for work themselves on a clock.
 		api := func(name, endpoint string, timeout time.Duration) *task.TriggerTask {
 			t := trigger(name, endpoint)
 			t.Client = targets.API.WithRequestTimeout(timeout)
@@ -364,7 +377,8 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		defs = append(defs,
 			scheduler.JobDef{
 				Name:      "scheduled-pickups",
-				Schedule:  "* * * * *", // every minute; the endpoint ends at one query unless a pickup is due
+				On:        pickupsDue, // each row's own time; no clock
+				Batch:     pickupsBatch,
 				Singleton: true,
 				Timeout:   pickupsTimeout + 30*time.Second,
 				Task:      api("scheduled-pickups", "/v1/internal/jobs/pickups/run", pickupsTimeout),

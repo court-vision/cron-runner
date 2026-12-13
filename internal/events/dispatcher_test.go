@@ -20,6 +20,7 @@ type memStore struct {
 	events  []task.Event
 	handled map[string]map[int64]bool
 	reads   int
+	deleted int
 }
 
 func newMemStore() *memStore { return &memStore{handled: map[string]map[int64]bool{}} }
@@ -27,9 +28,51 @@ func newMemStore() *memStore { return &memStore{handled: map[string]map[int64]bo
 func (m *memStore) add(kind string) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	id := int64(len(m.events) + 1)
+	id := m.nextID()
 	m.events = append(m.events, task.Event{ID: id, Kind: kind, At: time.Now()})
 	return id
+}
+
+func (m *memStore) nextID() int64 {
+	var max int64
+	for _, e := range m.events {
+		if e.ID > max {
+			max = e.ID
+		}
+	}
+	return max + 1 + int64(m.deleted)
+}
+
+// addDue writes a due event for the time in `in` from now (ops.emit_due).
+func (m *memStore) addDue(kind string, in time.Duration) int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := m.nextID()
+	due := time.Now().Add(in)
+	m.events = append(m.events, task.Event{ID: id, Kind: kind, At: time.Now(), DueAt: &due})
+	return id
+}
+
+// remove deletes an event (ops.cancel_due, or emit_due replacing it).
+func (m *memStore) remove(id int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, e := range m.events {
+		if e.ID == id {
+			m.events = append(m.events[:i], m.events[i+1:]...)
+			m.deleted++
+			return
+		}
+	}
+}
+
+func (m *memStore) takes(kinds []string, kind string) bool {
+	for _, k := range kinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *memStore) Unhandled(_ context.Context, job string, kinds []string, maxAge time.Duration, limit int) ([]task.Event, error) {
@@ -38,19 +81,49 @@ func (m *memStore) Unhandled(_ context.Context, job string, kinds []string, maxA
 	m.reads++
 	var out []task.Event
 	for _, e := range m.events {
-		if m.handled[job][e.ID] || time.Since(e.At) > maxAge {
+		if m.handled[job][e.ID] || !m.takes(kinds, e.Kind) {
 			continue
 		}
-		for _, k := range kinds {
-			if e.Kind == k {
-				out = append(out, e)
-			}
+		if e.DueAt != nil && e.DueAt.After(time.Now()) {
+			continue // not due yet
 		}
-		if len(out) == limit {
-			break
+		if e.DueAt == nil && time.Since(e.At) > maxAge {
+			continue
 		}
+		out = append(out, e)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i].DueAt, out[j].DueAt
+		switch {
+		case a == nil || b == nil:
+			return a == nil && b != nil
+		case !a.Equal(*b):
+			return a.Before(*b)
+		}
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
+}
+
+func (m *memStore) NextDue(_ context.Context, job string, kinds []string) (time.Duration, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var next *time.Time
+	for _, e := range m.events {
+		if e.DueAt == nil || m.handled[job][e.ID] || !m.takes(kinds, e.Kind) {
+			continue
+		}
+		if next == nil || e.DueAt.Before(*next) {
+			next = e.DueAt
+		}
+	}
+	if next == nil {
+		return 0, false, nil
+	}
+	return time.Until(*next), true, nil
 }
 
 func (m *memStore) MarkHandled(_ context.Context, job string, ids []int64) error {
@@ -59,8 +132,14 @@ func (m *memStore) MarkHandled(_ context.Context, job string, ids []int64) error
 	if m.handled[job] == nil {
 		m.handled[job] = map[int64]bool{}
 	}
+	exists := map[int64]bool{}
+	for _, e := range m.events {
+		exists[e.ID] = true
+	}
 	for _, id := range ids {
-		m.handled[job][id] = true
+		if exists[id] { // as the Postgres store: an event gone meanwhile is not marked
+			m.handled[job][id] = true
+		}
 	}
 	return nil
 }
@@ -72,8 +151,9 @@ type fakeRunner struct {
 	mu      sync.Mutex
 	calls   map[string][][]int64
 	fail    map[string]bool
-	hold    chan struct{} // when set, each call waits on it
-	started chan struct{} // when set, each call says so before waiting on hold
+	hold    chan struct{}      // when set, each call waits on it
+	started chan struct{}      // when set, each call says so before waiting on hold
+	during  func([]task.Event) // when set, runs inside each call (the endpoint's own writes)
 }
 
 func newFakeRunner() *fakeRunner {
@@ -86,6 +166,9 @@ func (f *fakeRunner) RunEvents(job string, events []task.Event) error {
 	}
 	if f.hold != nil {
 		<-f.hold
+	}
+	if f.during != nil {
+		f.during(events)
 	}
 	ids := make([]int64, len(events))
 	for i, e := range events {
@@ -109,6 +192,8 @@ func (f *fakeRunner) callsOf(job string) [][]int64 {
 func newTestDispatcher(store Store, runner Runner, jobs map[string][]string) *Dispatcher {
 	d := NewDispatcher(store, runner, jobs, zerolog.New(io.Discard))
 	d.join = 20 * time.Millisecond
+	d.slack = 5 * time.Millisecond
+	d.retry = 80 * time.Millisecond
 	return d
 }
 
@@ -287,5 +372,176 @@ func TestRunWaitsForABackstopFlush(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after the call ended")
+	}
+}
+
+// ---- due events (backend migration 0069) ----
+
+var pickupsJob = map[string][]string{"scheduled-pickups": {"pickup.due", "lane.due"}}
+
+// A due event waits for its time, then goes out once, with no notify at that time.
+func TestADueEventIsSentWhenItFallsDue(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	d := newTestDispatcher(store, runner, pickupsJob)
+	ctx := context.Background()
+	defer func() { d.Stop(); d.Wait() }()
+
+	id := store.addDue("pickup.due", 150*time.Millisecond)
+	d.Notified(ctx, "pickup.due") // the write's notify: a read, no call yet
+	waitFor(t, func() bool { _, ok := d.NextDue()["scheduled-pickups"]; return ok }, "the job's due timer")
+	if calls := runner.callsOf("scheduled-pickups"); len(calls) != 0 {
+		t.Fatalf("sent before it was due: %v", calls)
+	}
+	waitFor(t, func() bool { return len(runner.callsOf("scheduled-pickups")) == 1 }, "the due call")
+	if calls := runner.callsOf("scheduled-pickups"); calls[0][0] != id {
+		t.Fatalf("calls = %v", calls)
+	}
+	time.Sleep(50 * time.Millisecond)
+	d.FlushAll(ctx)
+	if calls := runner.callsOf("scheduled-pickups"); len(calls) != 1 {
+		t.Errorf("handled due event sent again: %v", calls)
+	}
+	if _, ok := d.NextDue()["scheduled-pickups"]; ok {
+		t.Error("a timer is left with nothing due")
+	}
+}
+
+// A row's time moving replaces its event: the timer follows the new one.
+func TestAReplacedDueEventMovesTheTimer(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	d := newTestDispatcher(store, runner, pickupsJob)
+	ctx := context.Background()
+	defer func() { d.Stop(); d.Wait() }()
+
+	first := store.addDue("pickup.due", time.Hour)
+	d.FlushAll(ctx)
+	far := d.NextDue()["scheduled-pickups"]
+	if time.Until(far) < 59*time.Minute {
+		t.Fatalf("timer at %v, want an hour out", far)
+	}
+	store.remove(first)
+	second := store.addDue("pickup.due", 30*time.Millisecond)
+	d.Notified(ctx, "pickup.due")
+	waitFor(t, func() bool { return len(runner.callsOf("scheduled-pickups")) == 1 }, "the moved event's call")
+	if calls := runner.callsOf("scheduled-pickups"); calls[0][0] != second {
+		t.Fatalf("calls = %v, want the new event alone", calls)
+	}
+}
+
+// A burst of due rows goes out the job's batch at a time, and what one flush
+// leaves (maxRounds) goes a moment later, not at the backstop.
+func TestDueEventsGoOutABatchAtATime(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	d := newTestDispatcher(store, runner, pickupsJob)
+	d.SetBatches(map[string]int{"scheduled-pickups": 2})
+	ctx := context.Background()
+	defer func() { d.Stop(); d.Wait() }()
+
+	for i := 0; i < 2*maxRounds+3; i++ {
+		store.addDue("pickup.due", -time.Minute)
+	}
+	d.FlushAll(ctx)
+	if calls := runner.callsOf("scheduled-pickups"); len(calls) != maxRounds {
+		t.Fatalf("first flush made %d calls, want %d", len(calls), maxRounds)
+	}
+	waitFor(t, func() bool { return len(runner.callsOf("scheduled-pickups")) == maxRounds+2 }, "the rest")
+	for i, c := range runner.callsOf("scheduled-pickups") {
+		if want := 2; i == maxRounds+1 {
+			want = 1
+			if len(c) != want {
+				t.Errorf("call %d carried %d, want %d", i, len(c), want)
+			}
+		} else if len(c) != want {
+			t.Errorf("call %d carried %d, want %d", i, len(c), want)
+		}
+	}
+}
+
+// A failed call leaves its due events, sent again RetryFailed later.
+func TestAFailedDueCallIsRetriedSoon(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	d := newTestDispatcher(store, runner, pickupsJob)
+	ctx := context.Background()
+	defer func() { d.Stop(); d.Wait() }()
+	runner.mu.Lock()
+	runner.fail["scheduled-pickups"] = true
+	runner.mu.Unlock()
+
+	store.addDue("lane.due", -time.Second)
+	d.FlushAll(ctx)
+	start := time.Now()
+	if calls := runner.callsOf("scheduled-pickups"); len(calls) != 1 {
+		t.Fatalf("calls = %v, want the failed one", calls)
+	}
+	runner.mu.Lock()
+	runner.fail["scheduled-pickups"] = false
+	runner.mu.Unlock()
+	waitFor(t, func() bool { return len(runner.callsOf("scheduled-pickups")) == 2 }, "the retry")
+	if waited := time.Since(start); waited < 60*time.Millisecond {
+		t.Errorf("retried after %v, want about RetryFailed", waited)
+	}
+}
+
+// The run's own write replaces the event that started it (a claim's lease): the
+// mark skips it and the rest of the batch is still marked.
+func TestAnEventReplacedDuringItsCallIsNotMarked(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	d := newTestDispatcher(store, runner, pickupsJob)
+	ctx := context.Background()
+	defer func() { d.Stop(); d.Wait() }()
+
+	claimed := store.addDue("pickup.due", -time.Second)
+	other := store.addDue("pickup.due", -time.Second)
+	var lease int64
+	runner.during = func([]task.Event) {
+		if lease == 0 {
+			store.remove(claimed)
+			lease = store.addDue("pickup.due", time.Hour)
+		}
+	}
+	d.FlushAll(ctx)
+	if calls := runner.callsOf("scheduled-pickups"); len(calls) != 1 || len(calls[0]) != 2 {
+		t.Fatalf("calls = %v", calls)
+	}
+	if !store.handled["scheduled-pickups"][other] || store.handled["scheduled-pickups"][claimed] {
+		t.Errorf("handled = %v", store.handled)
+	}
+	if at := d.NextDue()["scheduled-pickups"]; time.Until(at) < 59*time.Minute {
+		t.Errorf("timer at %v, want the lease's end", at)
+	}
+}
+
+// A due event is sent however late (a day overdue still settles), unlike a plain one.
+func TestAnOverdueEventIsStillSent(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	d := newTestDispatcher(store, runner, pickupsJob)
+	defer func() { d.Stop(); d.Wait() }()
+	store.addDue("pickup.due", -CatchUp-time.Hour)
+	d.FlushAll(context.Background())
+	if calls := runner.callsOf("scheduled-pickups"); len(calls) != 1 {
+		t.Errorf("calls = %v, want the overdue event", calls)
+	}
+}
+
+// Stop cancels a timer set far ahead, so Wait returns at shutdown.
+func TestStopCancelsDueTimers(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	d := newTestDispatcher(store, runner, pickupsJob)
+	store.addDue("pickup.due", 24*time.Hour)
+	d.FlushAll(context.Background())
+	if len(d.NextDue()) != 1 {
+		t.Fatal("no timer set")
+	}
+	d.Stop()
+	done := make(chan struct{})
+	go func() { d.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Wait blocked on a cancelled timer")
+	}
+	d.FlushAll(context.Background())
+	if len(d.NextDue()) != 0 {
+		t.Error("a timer set after Stop")
 	}
 }

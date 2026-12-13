@@ -8,12 +8,15 @@ import (
 
 // Event is one row of ops.events: a write to our own tables that a job reacts to.
 // Kind names what happened ("post_game.finished"); Keys holds what it touched, as
-// the trigger wrote it (arrays such as dates, players, teams).
+// the trigger wrote it (arrays such as dates, players, teams). A due event (a
+// row's own time, backend migration 0069: "pickup.due") carries DueAt and is
+// sent once that time has passed.
 type Event struct {
-	ID   int64           `json:"id"`
-	Kind string          `json:"kind"`
-	Keys json.RawMessage `json:"keys"`
-	At   time.Time       `json:"at"`
+	ID    int64           `json:"id"`
+	Kind  string          `json:"kind"`
+	Keys  json.RawMessage `json:"keys"`
+	At    time.Time       `json:"at"`
+	DueAt *time.Time      `json:"due_at,omitempty"`
 }
 
 type eventsKey struct{}

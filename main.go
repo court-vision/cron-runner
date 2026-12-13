@@ -85,6 +85,7 @@ func main() {
 		}
 		defer store.Close()
 		d := events.NewDispatcher(store, sched, sched.EventJobs(), log)
+		d.SetBatches(sched.EventBatches())
 		listener := events.NewListener(cfg.DatabaseURL, d, store, log)
 		srv.SetEvents(func() any { return listener.Status() })
 		go func() {

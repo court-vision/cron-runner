@@ -60,7 +60,7 @@ var expected = []struct {
 	{"daily-rankings", "0 10,15 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
 	{"news-claims", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/news-claims"},
 	{"analyst", "30 10,15 * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/analyst?if_due=true"},
-	{"scheduled-pickups", "* * * * *", false, true, 3 * time.Minute, "/v1/internal/jobs/pickups/run"},
+	{"scheduled-pickups", "", false, true, 3 * time.Minute, "/v1/internal/jobs/pickups/run"},
 	{"dime-checkins", "*/15 * * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/checkins/run"},
 	{"dime-asks", "* * * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/asks/run"},
 	{"question-retention", "20 9 * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/ai/questions/redact"},
@@ -210,9 +210,6 @@ func TestScheduleNextFire(t *testing.T) {
 		{"schedule-sync", utc(2026, time.August, 31, 12, 0, 0), utc(2026, time.September, 7, 12, 0, 0)},
 		// playoffs: once daily.
 		{"playoffs", utc(2026, time.April, 20, 6, 0, 0), utc(2026, time.April, 21, 6, 0, 0)},
-		// scheduled-pickups: every minute, no quiet hours.
-		{"scheduled-pickups", utc(2026, time.November, 1, 12, 0, 30), utc(2026, time.November, 1, 12, 1, 0)},
-		{"scheduled-pickups", utc(2026, time.November, 1, 23, 59, 0), utc(2026, time.November, 2, 0, 0, 0)},
 		// availability: even minutes only, all day (the endpoint's slots count on it).
 		{"availability", utc(2026, time.November, 1, 12, 0, 0), utc(2026, time.November, 1, 12, 2, 0)},
 		{"availability", utc(2026, time.November, 1, 12, 1, 0), utc(2026, time.November, 1, 12, 2, 0)},
@@ -260,11 +257,12 @@ func TestScheduleNextFire(t *testing.T) {
 // eventJobs mirrors the registry's On lists: which jobs events start, and on
 // which kinds (ops.events.kind, written by the triggers in backend migrations).
 var eventJobs = map[string][]string{
-	"daily-rankings": {"post_game.finished"},
-	"news-claims":    {"news.stored"},
-	"analyst":        {"boards.stored"},
-	"dime-events":    {"news.stored", "verdict.reaction"},
-	"late-scratch":   {"verdict.reaction"},
+	"daily-rankings":    {"post_game.finished"},
+	"scheduled-pickups": {"pickup.due", "lane.due"},
+	"news-claims":       {"news.stored"},
+	"analyst":           {"boards.stored"},
+	"dime-events":       {"news.stored", "verdict.reaction"},
+	"late-scratch":      {"verdict.reaction"},
 	"engine-rerun": {
 		"post_game.finished", "verdict.changed", "note.changed",
 		"schedule.changed", "player_team.changed", "projections.stored", "box_scores.stored",
@@ -289,6 +287,10 @@ func TestEventJobs(t *testing.T) {
 	}
 	if got := sched.EventJobs(); len(got) != len(eventJobs) {
 		t.Errorf("scheduler's event jobs = %v, want %v", got, eventJobs)
+	}
+	// Each pickups call is a few ESPN calls a row: four due events at most.
+	if got := sched.EventBatches(); len(got) != 1 || got["scheduled-pickups"] != 4 {
+		t.Errorf("event batches = %v, want scheduled-pickups 4 alone", got)
 	}
 }
 
