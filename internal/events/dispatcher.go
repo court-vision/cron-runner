@@ -28,9 +28,13 @@
 // (one per job, replaced each time), so a row's own time is the trigger and
 // nothing polls for it. A row holds one unhandled due event: the trigger
 // replaces it when the row's time moves, so a timer can wake for an event that
-// has gone, which costs a read. After a failed call the job's due events wait
-// RetryFailed. On connect and on the backstop every job is flushed, which
-// sets its timer again (a restart loses none).
+// has gone, which costs a read. On connect and on the backstop every job is
+// flushed, which sets its timer again (a restart loses none).
+//
+// After a failed flush the job is held RetryFailed: a notify, the backstop or
+// a connect inside the hold sends it nothing and sets its timer for the hold's
+// end instead, so a failing endpoint is called once a minute at most, however
+// many writes or due times fall meanwhile, and nothing asked for is dropped.
 package events
 
 import (
@@ -65,8 +69,8 @@ const (
 	// DueSlack is how long after an event's due time the job is sent it: the
 	// endpoint checks the time with its own clock, which may be a little behind.
 	DueSlack = time.Second
-	// RetryFailed is how long a job whose call failed waits before its due
-	// events are sent again.
+	// RetryFailed is how long a job whose flush failed is held: nothing is
+	// sent to it until then, whatever asks for a flush.
 	RetryFailed = time.Minute
 )
 
@@ -114,9 +118,10 @@ type Dispatcher struct {
 	retry   time.Duration // RetryFailed
 
 	mu       sync.Mutex
-	waiting  map[string]bool // a join timer is set for the job
-	flushing map[string]bool // a flush of the job is going
-	again    map[string]bool // asked to flush while one was going
+	waiting  map[string]bool      // a join timer is set for the job
+	flushing map[string]bool      // a flush of the job is going
+	again    map[string]bool      // asked to flush while one was going
+	held     map[string]time.Time // the job's last flush failed: send it nothing before this
 	due      map[string]*dueTimer
 	stopped  bool // Stop was called: no more due timers
 	wg       sync.WaitGroup
@@ -149,6 +154,7 @@ func NewDispatcher(store Store, runner Runner, jobs map[string][]string, log zer
 		waiting:  make(map[string]bool),
 		flushing: make(map[string]bool),
 		again:    make(map[string]bool),
+		held:     make(map[string]time.Time),
 		due:      make(map[string]*dueTimer),
 	}
 }
@@ -226,13 +232,25 @@ func (d *Dispatcher) FlushAll(ctx context.Context) {
 // Flush sends the job the events it has not handled, a batch per call, until
 // none are left, a call fails or maxRounds calls are made. A flush asked for
 // while one of the same job is going runs again when that one ends, so an
-// event written during a run is not left for the backstop.
+// event written during a run is not left for the backstop. One asked for while
+// the job is held after a failure runs when the hold ends.
 func (d *Dispatcher) Flush(ctx context.Context, job string) {
 	d.mu.Lock()
 	if d.flushing[job] {
 		d.again[job] = true
 		d.mu.Unlock()
 		return
+	}
+	if until, ok := d.held[job]; ok {
+		if left := time.Until(until); left > 0 {
+			if dt := d.due[job]; dt == nil || dt.at.After(until) {
+				d.setTimer(ctx, job, left, true)
+			}
+			d.mu.Unlock()
+			d.log.Debug().Str("job", job).Dur("left", left).Msg("events_held")
+			return
+		}
+		delete(d.held, job)
 	}
 	d.flushing[job] = true
 	d.mu.Unlock()
@@ -242,7 +260,14 @@ func (d *Dispatcher) Flush(ctx context.Context, job string) {
 		wait, ok := d.nextWait(ctx, job, out)
 
 		d.mu.Lock()
-		if !d.again[job] || ctx.Err() != nil {
+		if out == failed {
+			d.held[job] = time.Now().Add(d.retry)
+			if d.again[job] && (!ok || wait > d.retry) {
+				// Asked for during the failed run: it runs when the hold ends.
+				wait, ok = d.retry, true
+			}
+		}
+		if out == failed || !d.again[job] || ctx.Err() != nil {
 			d.flushing[job] = false
 			d.again[job] = false
 			d.setTimer(ctx, job, wait, ok)
@@ -255,8 +280,9 @@ func (d *Dispatcher) Flush(ctx context.Context, job string) {
 }
 
 // nextWait is how long until the job should be flushed for its next due event
-// (DueSlack after it, or RetryFailed after a failure), and false when it has
-// none or that can't be read (the backstop and the next connect flush it).
+// (DueSlack after it, and not before the hold's end after a failure), and false
+// when it has none or that can't be read (the backstop and the next connect
+// flush it).
 func (d *Dispatcher) nextWait(ctx context.Context, job string, out outcome) (time.Duration, bool) {
 	if ctx.Err() != nil {
 		return 0, false
@@ -344,7 +370,8 @@ func (d *Dispatcher) flushOnce(ctx context.Context, job string) outcome {
 		}
 		log.Info().Int("events", len(events)).Int64("first_event", ids[0]).Str("kind", events[0].Kind).Msg("events_sent")
 		if err := d.runner.RunEvents(job, events); err != nil {
-			// Left unhandled: the backstop sends them again (due events, RetryFailed later).
+			// Left unhandled and the job held RetryFailed: due events go again at
+			// the hold's end, others at the backstop or the next notify after it.
 			log.Warn().Err(err).Int("events", len(events)).Msg("events_run_failed")
 			return failed
 		}

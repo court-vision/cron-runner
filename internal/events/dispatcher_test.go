@@ -183,6 +183,12 @@ func (f *fakeRunner) RunEvents(job string, events []task.Event) error {
 	return nil
 }
 
+func (f *fakeRunner) setFail(job string, fail bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fail[job] = fail
+}
+
 func (f *fakeRunner) callsOf(job string) [][]int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -256,28 +262,101 @@ func TestOneEventFeedsEveryJobThatTakesIt(t *testing.T) {
 	}
 }
 
-func TestAFailedRunIsSentAgainByTheBackstop(t *testing.T) {
+// A failed run holds the job RetryFailed: a backstop inside the hold sends it
+// nothing and the event goes once the hold ends, then never again.
+func TestAFailedRunIsSentAgainAfterTheHold(t *testing.T) {
 	store, runner := newMemStore(), newFakeRunner()
 	d := newTestDispatcher(store, runner, map[string][]string{"daily-rankings": {"post_game.finished"}})
 	ctx := context.Background()
-	runner.fail["daily-rankings"] = true
+	defer func() { d.Stop(); d.Wait() }()
+	runner.setFail("daily-rankings", true)
 
 	store.add("post_game.finished")
 	d.Notified(ctx, "post_game.finished")
-	d.Wait()
-	if calls := runner.callsOf("daily-rankings"); len(calls) != 1 {
-		t.Fatalf("calls = %v, want 1 (failed)", calls)
-	}
+	waitFor(t, func() bool { return len(runner.callsOf("daily-rankings")) == 1 }, "the failed call")
+	start := time.Now()
 
-	runner.fail["daily-rankings"] = false
-	d.FlushAll(ctx) // the backstop
-	calls := runner.callsOf("daily-rankings")
-	if len(calls) != 2 || calls[1][0] != 1 {
+	runner.setFail("daily-rankings", false)
+	d.FlushAll(ctx) // the backstop, inside the hold
+	if calls := runner.callsOf("daily-rankings"); len(calls) != 1 {
+		t.Fatalf("calls = %v, want none during the hold", calls)
+	}
+	waitFor(t, func() bool { return len(runner.callsOf("daily-rankings")) == 2 }, "the call at the hold's end")
+	if waited := time.Since(start); waited < 60*time.Millisecond {
+		t.Errorf("sent again after %v, want about RetryFailed", waited)
+	}
+	if calls := runner.callsOf("daily-rankings"); calls[1][0] != 1 {
 		t.Fatalf("calls = %v, want the event sent again", calls)
 	}
 	d.FlushAll(ctx)
 	if got := runner.callsOf("daily-rankings"); len(got) != 2 {
 		t.Errorf("handled event sent a third time: %v", got)
+	}
+}
+
+// Notifies during a hold (an endpoint down while writes keep coming) make no
+// calls: the job is called once when the hold ends, with everything.
+func TestNotifiesDuringAHoldWaitForItsEnd(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	d := newTestDispatcher(store, runner, pickupsJob)
+	ctx := context.Background()
+	defer func() { d.Stop(); d.Wait() }()
+	runner.setFail("scheduled-pickups", true)
+
+	store.addDue("pickup.due", -time.Second)
+	d.FlushAll(ctx)
+	start := time.Now()
+	for i := 0; i < 3; i++ {
+		store.addDue("pickup.due", -time.Second)
+		d.Notified(ctx, "pickup.due")
+		time.Sleep(25 * time.Millisecond) // past the join: each notify's flush runs
+	}
+	if calls := runner.callsOf("scheduled-pickups"); len(calls) != 1 {
+		t.Fatalf("calls = %v, want only the failed one during the hold", calls)
+	}
+	runner.setFail("scheduled-pickups", false)
+	waitFor(t, func() bool { return len(runner.callsOf("scheduled-pickups")) == 2 }, "the call at the hold's end")
+	if waited := time.Since(start); waited < 60*time.Millisecond {
+		t.Errorf("called again after %v, want about RetryFailed", waited)
+	}
+	if calls := runner.callsOf("scheduled-pickups"); len(calls[1]) != 4 {
+		t.Errorf("calls = %v, want all 4 events in the call after the hold", calls)
+	}
+}
+
+// A notify while a call is going that then fails is not run straight after it:
+// it waits for the hold's end like any other.
+func TestAFlushAskedDuringAFailedCallWaitsForTheHold(t *testing.T) {
+	store, runner := newMemStore(), newFakeRunner()
+	d := newTestDispatcher(store, runner, map[string][]string{"engine": {"verdicts.changed"}})
+	ctx := context.Background()
+	defer func() { d.Stop(); d.Wait() }()
+	runner.setFail("engine", true)
+	runner.hold = make(chan struct{})
+	runner.started = make(chan struct{}, 2)
+
+	store.add("verdicts.changed")
+	d.Notified(ctx, "verdicts.changed")
+	signal(t, runner.started, "the first call")
+	store.add("verdicts.changed")
+	d.Notified(ctx, "verdicts.changed")
+	time.Sleep(40 * time.Millisecond) // its flush finds the first still going
+	release(t, runner.hold, "the first call (fails)")
+	start := time.Now()
+
+	time.Sleep(30 * time.Millisecond)
+	if calls := runner.callsOf("engine"); len(calls) != 1 {
+		t.Fatalf("calls = %v, want no call straight after the failure", calls)
+	}
+	runner.setFail("engine", false)
+	signal(t, runner.started, "the call at the hold's end")
+	release(t, runner.hold, "the call at the hold's end")
+	if waited := time.Since(start); waited < 60*time.Millisecond {
+		t.Errorf("called again after %v, want about RetryFailed", waited)
+	}
+	waitFor(t, func() bool { return len(runner.callsOf("engine")) == 2 }, "the second call")
+	if calls := runner.callsOf("engine"); len(calls[1]) != 2 {
+		t.Errorf("calls = %v, want both events after the hold", calls)
 	}
 }
 
@@ -463,9 +542,7 @@ func TestAFailedDueCallIsRetriedSoon(t *testing.T) {
 	d := newTestDispatcher(store, runner, pickupsJob)
 	ctx := context.Background()
 	defer func() { d.Stop(); d.Wait() }()
-	runner.mu.Lock()
-	runner.fail["scheduled-pickups"] = true
-	runner.mu.Unlock()
+	runner.setFail("scheduled-pickups", true)
 
 	store.addDue("lane.due", -time.Second)
 	d.FlushAll(ctx)
@@ -473,9 +550,7 @@ func TestAFailedDueCallIsRetriedSoon(t *testing.T) {
 	if calls := runner.callsOf("scheduled-pickups"); len(calls) != 1 {
 		t.Fatalf("calls = %v, want the failed one", calls)
 	}
-	runner.mu.Lock()
-	runner.fail["scheduled-pickups"] = false
-	runner.mu.Unlock()
+	runner.setFail("scheduled-pickups", false)
 	waitFor(t, func() bool { return len(runner.callsOf("scheduled-pickups")) == 2 }, "the retry")
 	if waited := time.Since(start); waited < 60*time.Millisecond {
 		t.Errorf("retried after %v, want about RetryFailed", waited)
