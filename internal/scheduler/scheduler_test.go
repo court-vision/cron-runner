@@ -219,27 +219,32 @@ func TestARestingTickIsPassedOver(t *testing.T) {
 	time.Sleep(2200 * time.Millisecond) // two ticks or so, both resting
 	mu.Lock()
 	n := asked
-	resting = false
 	mu.Unlock()
 	if n == 0 {
 		t.Fatal("Rest was never asked")
 	}
+	// Still resting while these are read, so no tick can slip in between.
 	if got := runs(); got != 0 {
 		t.Errorf("%d runs while resting, want 0", got)
 	}
 	if st := s.Statuses()[0]; st.RunCount != 0 || st.LastResult != "never" || st.LastRun != nil {
 		t.Errorf("while resting, status = %+v; want no run recorded", st)
 	}
+	mu.Lock()
+	resting = false
+	mu.Unlock()
 
+	// Wait for a finished run. A later tick may already be marked running,
+	// so judge the finished run by its own record, not last_result.
+	var st JobStatus
 	deadline := time.Now().Add(5 * time.Second)
-	for s.Statuses()[0].RunCount == 0 {
+	for st = s.Statuses()[0]; len(st.RecentRuns) == 0; st = s.Statuses()[0] {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for a tick to run once the rest ended")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	st := s.Statuses()[0]
-	if runs() == 0 || st.LastResult != "success" || len(st.RecentRuns) == 0 || st.RecentRuns[0].Trigger != TriggerClock {
+	if runs() == 0 || st.RunCount == 0 || st.RecentRuns[0].Result != "success" || st.RecentRuns[0].Trigger != TriggerClock {
 		t.Errorf("after the rest, status = %+v; want a recorded clock run", st)
 	}
 }
