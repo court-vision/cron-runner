@@ -6,6 +6,7 @@ import (
 	"os/signal"
 	"sort"
 	"syscall"
+	_ "time/tzdata" // the image has no zoneinfo; the ET clocks (CRON_TZ=America/New_York) need it
 
 	"cron-runner/internal/config"
 	"cron-runner/internal/events"

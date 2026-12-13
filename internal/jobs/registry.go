@@ -49,11 +49,16 @@ import (
 //	               the live wire (LIVE_WIRE_URL, internal/wire) for the
 //	               browsers' streams; the job never waits for the wire.
 //	post-game      Game logs, season/rolling/advanced stats, ownership, matchup
-//	               scores, schedule. The endpoint runs only inside a window that
-//	               opens 150 min after the latest tip and lasts 210 min, once all
-//	               games are Final; ESPN-gated pipelines wait for ESPN's scoring
-//	               period to advance (2:30 AM CST fallback). Every 15 min
-//	               02:00–13:45 UTC (10 PM–9:45 AM EDT / 9 PM–8:45 AM EST).
+//	               scores, schedule. Events only, no clock: live stats says when
+//	               every game of the night is final and stored (slate.final
+//	               {dates}), and each look the endpoint takes sets the time of
+//	               the next one on the bus (post_game.due {dates}): a pipeline
+//	               that waits on ESPN's scoring period or the 2 AM CST gate, a
+//	               retry after a failure, the window's close, and at the close
+//	               a fallback for the next game night in case live stats never
+//	               calls it. A night whose pipelines have all run cancels its
+//	               due look. (Until 2026-12 a clock asked every 15 min
+//	               02:00-13:45 UTC; 43 of 48 calls a day did nothing.)
 //	schedule-sync  Refreshes future rows of nba.games (tip-off times, moved or
 //	               postponed games) from the NBA CDN schedule feed. Mondays
 //	               12:00 UTC (8 AM EDT / 7 AM EST).
@@ -102,24 +107,26 @@ import (
 //	               game left, nba.player_projections source cv_live), then
 //	               Court Vision's two standard boards built on it and ESPN's
 //	               ranks, stored once a morning in nba.daily_rankings. One
-//	               endpoint runs both, in that order. Runs when a post-game
-//	               batch finishes (event post_game.finished: last night's box
-//	               scores are in), plus two clock ticks as fallbacks: 10:00 UTC
-//	               (5 AM EST / 6 AM EDT), for a morning whose event was missed or
-//	               came before the backend's day turned at 3 AM ET, and 15:00
-//	               UTC (10 AM EST / 11 AM EDT), when the endpoint stores what
-//	               there is. The endpoint skips outside the regular season and
-//	               once the day is stored, so a tick after the build is one
-//	               query. (Until 2026-12-09 it tried hourly 10:00–16:00 UTC.)
+//	               endpoint runs both, in that order. One clock, 3:15 AM ET
+//	               (CRON_TZ, so it follows daylight saving): the fantasy day has
+//	               turned and last night's game logs are usually in. Otherwise
+//	               the endpoint sets its own next time (daily_rankings.due): the
+//	               post-game batch that stores the game logs after 3:15 asks for
+//	               it at once; a morning still waiting looks again at 10 AM ET
+//	               (when it stores what there is); a held lock in five minutes;
+//	               an error in thirty. The endpoint skips outside the regular
+//	               season and once the day is stored. (Until 2026-12 it ran on
+//	               every post_game.finished, which fired every 15 min overnight,
+//	               plus 10:00 and 15:00 UTC: 11 of 12 calls a day did nothing.)
 //	engine-rerun   The pricing engine (features service) builds its state again
 //	               from the tables when what it reads changes: a verdict, a
 //	               note, the schedule, a player's team, a stored snapshot, a
 //	               game's box score at its final (box_scores.stored, from the
-//	               live-stats run), or last night's box scores
-//	               (post_game.finished). Its clock is the day turning: the
-//	               engine prices from the fantasy day, which turns at 3 AM ET,
-//	               so it runs at 07:05 and 08:05 UTC (one of them is 3:05 AM ET
-//	               whatever the season; the other changes nothing). The engine
+//	               live-stats run), or last night's game logs
+//	               (game_logs.stored, once a night from the post-game batch that
+//	               stores them). Its clock is the day turning: the engine prices
+//	               from the fantasy day, which turns at 3 AM ET, so it runs at
+//	               3:05 AM ET (CRON_TZ, whatever the offset). The engine
 //	               has no poll of its own, and cron-runner's backstop pass
 //	               covers a missed notify. POST /v1/rerun on the
 //	               features service (FEATURES_SERVER_ENDPOINT, FEATURES_TOKEN);
@@ -184,11 +191,12 @@ import (
 const newsTimeout = 4 * time.Minute
 
 // engineInputs are the event kinds the pricing engine reruns on: every write to
-// a table it reads (the triggers in backend migration 0066), and each final box
+// a table it reads (the triggers in backend migration 0066), each final box
 // score the live-stats run writes into the game log (box_scores.stored,
-// recorded in its write).
+// recorded in its write), and the night's game logs (game_logs.stored, from the
+// post-game batch that stores them).
 var engineInputs = []string{
-	"post_game.finished",
+	"game_logs.stored",
 	"verdict.changed",
 	"note.changed",
 	"schedule.changed",
@@ -196,6 +204,19 @@ var engineInputs = []string{
 	"projections.stored",
 	"box_scores.stored",
 }
+
+// postGameLooks start the post-game job: live stats calling the night final
+// (slate.final) and the next look each look sets (post_game.due). Both name the
+// night ({"dates":["2026-03-05"]}); the endpoint looks at each night named.
+var postGameLooks = []string{"slate.final", "post_game.due"}
+
+// morningBuildDue is the morning build's own next time, set by the endpoint
+// (a wait, a retry) and by the post-game batch that stores the game logs.
+var morningBuildDue = []string{"daily_rankings.due"}
+
+// dayTurnET is 3 AM ET, when the fantasy day turns. Clocks that follow it are
+// written in New York time so daylight saving moves them with it.
+const dayTurnET = "CRON_TZ=America/New_York "
 
 // newsInputs are what the news feed stores: each item it adds to nba.news_items
 // (backend migration 0067).
@@ -292,7 +313,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		},
 		{
 			Name:      "post-game",
-			Schedule:  "0/15 2-13 * * *",
+			On:        postGameLooks, // the night's final, then each look's own next time; no clock
 			Singleton: true,
 			Timeout:   5 * time.Minute,
 			Task:      trigger("post-game", "/v1/internal/pipelines/post-game"),
@@ -334,8 +355,8 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		},
 		{
 			Name:      "daily-rankings",
-			Schedule:  "0 10,15 * * *", // fallbacks: 10:00 UTC (5 AM EST / 6 AM EDT) and 15:00 UTC (10 AM EST / 11 AM EDT)
-			On:        []string{"post_game.finished"},
+			Schedule:  dayTurnET + "15 3 * * *", // 3:15 AM ET; later tries are its own due times
+			On:        morningBuildDue,
 			Singleton: true,
 			Timeout:   5 * time.Minute,
 			Task:      trigger("daily-rankings", "/v1/internal/pipelines/daily-rankings"),
@@ -433,7 +454,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		rerun.Client = targets.Features
 		defs = append(defs, scheduler.JobDef{
 			Name:      "engine-rerun",
-			Schedule:  "5 7,8 * * *", // the day turning: 3:05 AM ET is 07:05 UTC in summer, 08:05 UTC in winter
+			Schedule:  dayTurnET + "5 3 * * *", // the day turning: 3:05 AM ET
 			On:        engineInputs,
 			Singleton: true,
 			Timeout:   2 * time.Minute,

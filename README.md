@@ -54,21 +54,21 @@ cron-runner/
 
 ## Jobs
 
-All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA game times are US/Eastern, which is UTC-4 (EDT) from mid-March to early November and UTC-5 (EST) otherwise, so every window is padded by an hour to hold across the DST switch. `live-stats` uses a six-field expression whose first field is seconds (`WithSeconds: true`); the others are standard five-field cron.
+All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA game times are US/Eastern, which is UTC-4 (EDT) from mid-March to early November and UTC-5 (EST) otherwise, so every window is padded by an hour to hold across the DST switch. The two clocks that follow the fantasy day's turn at 3 AM ET (`daily-rankings`, `engine-rerun`) are written in New York time instead, with a `CRON_TZ=America/New_York` prefix, so they move with daylight saving; the binary embeds the zone database (`time/tzdata`), since the image has none. `live-stats` uses a six-field expression whose first field is seconds (`WithSeconds: true`); the others are standard five-field cron.
 
 | Job | UTC schedule | Eastern equivalent | Endpoint (`POST`) | Data-platform gate |
 |---|---|---|---|---|
 | `pre-game` | `0/15 13-23,0-1 * * *` | every 15 min, 9:00 AM–9:45 PM EDT (8:00 AM–8:45 PM EST) | `/v1/internal/pipelines/pre-game` | No-op unless games today and now ≥ first tip − 150 min; per-pipeline dedup (once per NBA date) and concurrency check. Returns at once; pipelines run in the background. |
 | `live-stats` | `*/15 * 16-23,0-7 * * *` (6-field) | every 15 s, noon–3:59 AM EDT (11:00 AM–2:59 AM EST) | `/v1/internal/pipelines/live-stats` | No-op unless games today and within 15 min of the first tip; runs in milliseconds otherwise. Falls back to the live scoreboard for playoff dates missing from `nba.games`. |
-| `post-game` | `0/15 2-13 * * *` | every 15 min, 10:00 PM–9:45 AM EDT (9:00 PM–8:45 AM EST) | `/v1/internal/pipelines/post-game` | Only inside a window that opens 150 min after the latest tip and lasts 210 min, and only once every game is Final. Per-pipeline dedup; ESPN-gated pipelines wait for ESPN's scoring period to advance (2:30 AM CST fallback). |
+| `post-game` | events `slate.final`, `post_game.due` only | when live stats has every game of the night final and stored; then at each time the endpoint sets | `/v1/internal/pipelines/post-game` | No clock. Live stats records `slate.final` (keys: `dates`) on the run that leaves the night's last game final and stored, and each look the endpoint takes sets its next one as a due event (`post_game.due`, keys: `dates`): a pipeline waiting on ESPN's scoring period (2:30 AM CST fallback) or the 2 AM CST gate, a retry 15 min after a failure, the window's close (210 min after it opens 150 min past the latest tip), and at the close a fallback look for the next game night in case live stats never calls it. Per-pipeline dedup counts from the night's last tip. A night whose pipelines have all run is closed then and its due look cancelled. Needs `DATABASE_URL` (no clock to fall back on). Until 2026-12 a clock asked every 15 min 02:00–13:45 UTC: 43 of 48 calls a day started nothing. |
 | `schedule-sync` | `0 12 * * 1` | Mondays 8:00 AM EDT (7:00 AM EST) | `/v1/internal/pipelines/game-start-times?source=cdn` | None on the cron side — an idempotent upsert of future `nba.games` rows (tip-off times, moved/postponed games) from the NBA CDN feed. |
 | `playoffs` | `0 6 * * *` | daily 2:00 AM EDT (1:00 AM EST) | `/v1/internal/pipelines/playoffs` | None on the cron side — upserts `nba.playoff_series` from NBA SeriesStandings. |
 | `scheduled-pickups` | events `pickup.due`, `lane.due` only (due events) | when a pending pickup or an active stream lane falls due | backend API `/v1/internal/jobs/pickups/run` | No clock: each pending scheduled pickup holds its attempt time (first attempt, retry or lease) and each active stream lane its next decision as a due event (backend migration 0069), and the job runs a second after one falls due, with the rows named. The backend makes those pickups and lane decisions and emails each owner the outcome; a row named but not due yet goes back on the bus at its time. At most 4 due events a call (each is a few ESPN calls); a burst (the rollover into a day) goes out 4 at a time. Its request gets 150 s. Registered only when `BACKEND_INTERNAL_URL` is set; without `DATABASE_URL` nothing starts it (a hand call with no body still takes every due row). Until step 4 a minute clock asked whether anything was due, about 1,440 calls a day that found nothing; until step 3 it went through the data-platform. |
 | `availability` | `*/2 * * * *` | every even minute, all day | `/v1/internal/pipelines/availability` | No-op (one `nba.games` read) unless a source is due: ESPN's injury list every 10 min and every tick in the 90 min before a tip, ESPN fantasy every 15 min on a game day from 11 AM ET (hourly otherwise), each game's box score in the 35 min before its tip. Writes only what changed to `nba.availability_reports` and the verdicts in `nba.player_availability`. Its slots assume even minutes. |
 | `dime-checkins` | `*/15 * * * *` | every quarter hour, all day | backend API `/v1/internal/jobs/checkins/run` | The backend starts what is due on each team with Dime's check-ins switched on (nothing when none is): the morning check-in from 09:00 ET (the weekly one on a matchup's first day), pre-lock from 45 min before the first tip, the night follow-up from 06:00 ET. In shadow: nothing is sent to ESPN. The turns run on in the backend, so the call answers at once. Registered only when `BACKEND_INTERNAL_URL` is set (until step 3 through the data-platform). |
 | `news` | `*/5 * * * *` | every 5 minutes, all day | `/v1/internal/pipelines/news` | The news feed: ESPN's injury notes, Rotowire's newest items and a third of the ESPN per-player watch set (tracked rosters plus the most-rostered others) every tick, RealGM one tick in three, into `nba.news_items` with the players and teams each is about. New items about players go to the backend for Dime's event check-ins. The data-platform counts ticks in 5-minute slots. |
-| `daily-rankings` | event `post_game.finished`, plus `0 10,15 * * *` | when a post-game batch finishes; fallbacks 6:00 AM and 11:00 AM EDT (5:00 and 10:00 AM EST) | `/v1/internal/pipelines/daily-rankings` | Stores Court Vision's two standard boards and ESPN's ranks for the day in `nba.daily_rankings`, once. No-op outside the regular season and (one query) once the day is stored. Runs when last night's box scores are in (the post-game batch's event); the clock ticks cover a missed event or one that came before the backend's day turned at 3 AM ET, and from 10 AM ET it stores what there is. |
-| `engine-rerun` | `5 7,8 * * *` (the day turning), and events (the seven kinds in **Events**) | when a table the pricing engine reads changes, and as the fantasy day turns | features service `/v1/rerun` | The pricing engine builds its state again from the tables (about 150 ms for the league) and answers once the new state is published, or `200` with `skipped` when it has no database. The one job that calls the **features** service (`FEATURES_SERVER_ENDPOINT`, `FEATURES_TOKEN`); registered only when that address is set. The engine prices from the fantasy day, which turns at 3 AM ET: 07:05 UTC is 3:05 AM in summer and 08:05 UTC in winter, and the other tick changes nothing. The engine has no poll of its own, and the listener's backstop covers a missed notify. |
+| `daily-rankings` | `CRON_TZ=America/New_York 15 3 * * *`, and event `daily_rankings.due` | 3:15 AM ET (08:15 UTC in EST, 07:15 in EDT); then at each time the endpoint sets | `/v1/internal/pipelines/daily-rankings` | Stores Court Vision's two standard boards and ESPN's ranks for the day in `nba.daily_rankings`, once. No-op outside the regular season and (one query) once the day is stored. The clock is the day turning (last night's game logs are usually in by then); otherwise the next try is a due event (`daily_rankings.due`, keys: `dates`) set by the data-platform: by the post-game batch that stores the game logs after 3:15, by a morning still waiting (10 AM ET, when it stores what there is), a held lock (5 min) or an error (30 min). Until 2026-12 it ran on `post_game.finished`, which fired every 15 min overnight, plus 10:00 and 15:00 UTC: 11 of 12 calls a day did nothing. |
+| `engine-rerun` | `CRON_TZ=America/New_York 5 3 * * *` (the day turning), and events (the seven kinds in **Events**) | when a table the pricing engine reads changes, and as the fantasy day turns | features service `/v1/rerun` | The pricing engine builds its state again from the tables (about 150 ms for the league) and answers once the new state is published, or `200` with `skipped` when it has no database. The one job that calls the **features** service (`FEATURES_SERVER_ENDPOINT`, `FEATURES_TOKEN`); registered only when that address is set. The engine prices from the fantasy day, which turns at 3 AM ET, so its clock is 3:05 AM ET in New York time (until 2026-12 two UTC ticks, 07:05 and 08:05, one of which changed nothing). The engine has no poll of its own, and the listener's backstop covers a missed notify. |
 | `news-claims` | event `news.stored` only | when the news feed stores an item | `/v1/internal/pipelines/news-claims` | The news reader (Jev, in shadow) reads each new injury, availability or lineup item into `nba.news_claims`. Asks nothing when nothing is unread, the reader is off or the month's cap is spent. Answers when its run is done, so its request gets 4 minutes, and a run that answered 200 with status `error` is a failure (its events are sent again). |
 | `analyst` | event `boards.stored`, plus `30 10,15 * * *` | when the morning's boards are stored; fallbacks half an hour after each morning-build tick | `/v1/internal/pipelines/analyst?if_due=true` | The analyst's morning run (one AI read per short-listed player, a daily spend). `if_due`: starts it only when the projection and boards are in, none is running and none has succeeded today, and answers at once (the run takes minutes). The clock ticks start a run a failed one left due. |
 | `dime-events` | events `news.stored`, `verdict.reaction` | when a news item is stored or a late scratch is recorded | backend API `/v1/internal/jobs/events/dime` | Each becomes an event on every team Dime runs that rosters the player; an event sent twice records nothing new. Registered only when `BACKEND_INTERNAL_URL` is set. |
@@ -97,8 +97,10 @@ A job can also be started by **events**: writes to our own tables, as opposed to
 
 | Event kind | Written when | Jobs |
 |---|---|---|
-| `post_game.finished` | a dispatched post-game batch's row in `nba.pipeline_batches` gets `completed_at` (keys: `dates`, `batches`) | `daily-rankings`, `engine-rerun` |
-| `pre_game.finished` | the same for a pre-game batch | — |
+| `slate.final` | no trigger: the data-platform's live-stats run records it with `ops.emit_event` on the run that leaves every game of the night final and stored (keys: `dates`) | `post-game` |
+| `post_game.due` | no trigger: the post-game endpoint's next look at a night, written with `ops.emit_due` (and dropped with `ops.cancel_due` once the night is closed). Due event (keys: `dates`) | `post-game` |
+| `game_logs.stored` | no trigger: the post-game batch that stores the night's game logs and season totals (`player_game_stats`, `player_season_stats`) records it once a night (keys: `dates`) | `engine-rerun` |
+| `daily_rankings.due` | no trigger: the morning build's next try, written with `ops.emit_due` by the data-platform (keys: `dates`). Due event | `daily-rankings` |
 | `verdict.changed` | `nba.player_availability`: a date's first verdict that differs from the player's previous game (else `available`), or a verdict or expected return that moves; reason or detail alone is not one (keys: `players`, `dates`) | `engine-rerun` |
 | `note.changed` | `nba.projection_adjustments`: a note written, replaced or retired (keys: `players`) | `engine-rerun` |
 | `schedule.changed` | `nba.games`: a game added, removed, or moved (date, teams, tip time); scores and status are not (keys: `dates`, `teams`, `games`) | `engine-rerun` |
@@ -204,8 +206,8 @@ Scheduler uptime plus the runtime state of every registered job — `next_run` f
     },
     {
       "name": "daily-rankings",
-      "schedule": "0 10,15 * * *",
-      "on": ["post_game.finished"],
+      "schedule": "CRON_TZ=America/New_York 15 3 * * *",
+      "on": ["daily_rankings.due"],
       "last_result": "success",
       "recent_runs": [
         { "triggered_at": "2026-11-01T08:52:03Z", "duration_ms": 41210, "result": "success", "trigger": "event" }
@@ -213,9 +215,8 @@ Scheduler uptime plus the runtime state of every registered job — `next_run` f
     },
     {
       "name": "post-game",
-      "schedule": "0/15 2-13 * * *",
+      "on": ["slate.final", "post_game.due"],
       "last_result": "never",
-      "next_run": "2026-11-01T02:30:00Z",
       "run_count": 0
     }
   ],
@@ -224,8 +225,8 @@ Scheduler uptime plus the runtime state of every registered job — `next_run` f
     "since": "2026-11-01T00:00:04Z",
     "last_notify": "2026-11-01T08:52:01Z",
     "notifies": 412,
-    "jobs": ["daily-rankings", "engine-rerun", "scheduled-pickups"],
-    "next_due": { "scheduled-pickups": "2026-11-01T23:05:01Z" }
+    "jobs": ["post-game", "daily-rankings", "engine-rerun", "scheduled-pickups"],
+    "next_due": { "post-game": "2026-11-01T06:31:01Z", "scheduled-pickups": "2026-11-01T23:05:01Z" }
   }
 }
 ```
