@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"cron-runner/internal/pipeline"
@@ -34,6 +35,29 @@ type TriggerTask struct {
 	// live-stats job hands it to the live wire). It must return at once: the
 	// run waits for it.
 	Then func(answer string)
+	// Quiet, when set, reads each answer that succeeded for "nothing to do
+	// yet" (the live-stats route's data.quiet: no game is on). The job then
+	// rests: Resting passes over its ticks until QuietEvery after that run
+	// started, so a job on a short tick asks as often as it needs to only
+	// while there is something to read.
+	Quiet      func(answer string) bool
+	QuietEvery time.Duration
+
+	quietAt atomic.Int64 // start of the last run that answered quiet (unix ns); 0 = it didn't
+}
+
+// restSlack is how much sooner than QuietEvery a tick may come and still run:
+// the clock's ticks land a few milliseconds either side of their second, so a
+// tick due exactly QuietEvery after a quiet run must not be passed over.
+const restSlack = time.Second
+
+// Resting says whether a tick at now is passed over: the last run answered
+// quiet less than QuietEvery ago. The scheduler then neither runs nor records
+// the tick (scheduler.JobDef.Rest). A run that failed, or answered anything
+// else, ends the rest.
+func (t *TriggerTask) Resting(now time.Time) bool {
+	at := t.quietAt.Load()
+	return t.Quiet != nil && at != 0 && now.Sub(time.Unix(0, at)) < t.QuietEvery-restSlack
 }
 
 func (t *TriggerTask) Name() string { return "trigger:" + t.Endpoint }
@@ -70,6 +94,13 @@ func (t *TriggerTask) Run(ctx context.Context) error {
 	}
 	completedAt := time.Now()
 	durationMs := completedAt.Sub(triggeredAt).Milliseconds()
+	if t.Quiet != nil {
+		if result.Success && t.Quiet(result.ResponseBody) {
+			t.quietAt.Store(triggeredAt.UnixNano())
+		} else {
+			t.quietAt.Store(0)
+		}
+	}
 
 	if t.Reporter != nil {
 		var httpStatus *int

@@ -59,7 +59,7 @@ All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA ga
 | Job | UTC schedule | Eastern equivalent | Endpoint (`POST`) | Data-platform gate |
 |---|---|---|---|---|
 | `pre-game` | `0/15 13-23,0-1 * * *` | every 15 min, 9:00 AM–9:45 PM EDT (8:00 AM–8:45 PM EST) | `/v1/internal/pipelines/pre-game` | No-op unless games today and now ≥ first tip − 150 min; per-pipeline dedup (once per NBA date) and concurrency check. Returns at once; pipelines run in the background. |
-| `live-stats` | `*/15 * 16-23,0-7 * * *` (6-field) | every 15 s, noon–3:59 AM EDT (11:00 AM–2:59 AM EST) | `/v1/internal/pipelines/live-stats` | No-op unless games today and within 15 min of the first tip; runs in milliseconds otherwise. Falls back to the live scoreboard for playoff dates missing from `nba.games`. |
+| `live-stats` | `*/5 * 16-23,0-7 * * *` (6-field) | every 5 s while a game is on, every 15 s otherwise, noon–3:59 AM EDT (11:00 AM–2:59 AM EST) | `/v1/internal/pipelines/live-stats` | No-op unless games today and within 15 min of the first tip, and once every game is final and stored; runs in milliseconds then, and answers `data.quiet: true`. After a quiet answer the job rests: its ticks are passed over (not called, reported or logged) until 15 s after that run started, so it asks every 5 s only while games are on. Falls back to the live scoreboard for playoff dates missing from `nba.games`. |
 | `post-game` | events `slate.final`, `post_game.due` only | when live stats has every game of the night final and stored; then at each time the endpoint sets | `/v1/internal/pipelines/post-game` | No clock. Live stats records `slate.final` (keys: `dates`) on the run that leaves the night's last game final and stored, and each look the endpoint takes sets its next one as a due event (`post_game.due`, keys: `dates`): a pipeline waiting on ESPN's scoring period (2:30 AM CST fallback) or the 2 AM CST gate, a retry 15 min after a failure, the window's close (210 min after it opens 150 min past the latest tip), and at the close a fallback look for the next game night in case live stats never calls it. Per-pipeline dedup counts from the night's last tip. A night whose pipelines have all run is closed then and its due look cancelled. Needs `DATABASE_URL` (no clock to fall back on). Until 2026-12 a clock asked every 15 min 02:00–13:45 UTC: 43 of 48 calls a day started nothing. |
 | `schedule-sync` | `0 12 * * 1` | Mondays 8:00 AM EDT (7:00 AM EST) | `/v1/internal/pipelines/game-start-times?source=cdn` | None on the cron side — an idempotent upsert of future `nba.games` rows (tip-off times, moved/postponed games) from the NBA CDN feed. |
 | `playoffs` | `0 6 * * *` | daily 2:00 AM EDT (1:00 AM EST) | `/v1/internal/pipelines/playoffs` | None on the cron side — upserts `nba.playoff_series` from NBA SeriesStandings. |
@@ -194,9 +194,9 @@ Scheduler uptime plus the runtime state of every registered job — `next_run` f
   "jobs": [
     {
       "name": "live-stats",
-      "schedule": "*/15 * 16-23,0-7 * * *",
+      "schedule": "*/5 * 16-23,0-7 * * *",
       "last_run": "2026-11-01T02:15:30.412Z",
-      "next_run": "2026-11-01T02:15:45Z",
+      "next_run": "2026-11-01T02:15:35Z",
       "last_result": "success",
       "last_duration": "212ms",
       "run_count": 1234,
@@ -251,7 +251,7 @@ The run report itself (`POST /v1/internal/cron/job-runs`) is sent asynchronously
 
 The cron-runner does not alert on its own and carries no Sentry SDK. Two layers cover it:
 
-- **Job failures** are alerted by the data-platform, not here. Every run's `RunReport` lands in `nba.cron_job_runs`, and the data-platform's alert notifier fires on a *streak* of consecutive failures per job (thresholds are per job — e.g. three `live-stats` failures in a row) and again on recovery. A single failed tick is noise by design, since the next tick retries; that is why the threshold is a streak and why the reporter retries a failed report once.
+- **Job failures** are alerted by the data-platform, not here. Every run's `RunReport` lands in `nba.cron_job_runs`, and the data-platform's alert notifier fires on a *streak* of consecutive failures per job (thresholds are per job — e.g. nine `live-stats` failures in a row, 45 s at its 5 s tick) and again on recovery. A single failed tick is noise by design, since the next tick retries; that is why the threshold is a streak and why the reporter retries a failed report once.
 - **A crashed or restart-looping process** is caught by Railway: the project webhook (deploy crashed / failed) posts to the ops Discord channel, and the service's healthcheck path is `/health`. If the process is up, the scheduler is running.
 
 For a manual look, `GET /health` says which commit is running and `GET /status` shows every job's last result, last error and next fire time. Every trigger logs a `correlation_id` that the data-platform echoes on its `http_request` line (see Logging), so a failed run can be followed into the request it made.
@@ -297,7 +297,7 @@ One service, built from `Dockerfile`, always on (this is **not** a Railway cron-
 The live wire streams live stats to the browsers that have the app open, as server-sent events. It is a second binary in this repo (`cmd/live-wire`, code in `internal/wire`) and its own Railway service, so the job runner never holds browser connections.
 
 ```
- live-stats tick (15 s) ──► data-platform run ──answer carries the sheet──► cron-runner
+ live-stats tick (5 s)  ──► data-platform run ──answer carries the sheet──► cron-runner
                                                                               │ POST /v1/sheet (private network, token)
                                                                               ▼
                                          browsers ◄── GET /v1/live/stream ── live wire (holds the night's last sheet)

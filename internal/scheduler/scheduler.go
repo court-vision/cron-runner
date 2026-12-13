@@ -33,6 +33,12 @@ type JobDef struct {
 	Task      task.Task
 	Singleton bool          // if true, a new run is dropped if the previous is still running
 	Timeout   time.Duration // 0 = no timeout; cancels the job's context when exceeded
+	// Rest, when set, is asked at each clock tick: true passes the tick over,
+	// so it is neither run, nor counted in the job's status, nor logged. The
+	// live-stats job rests while the data-platform answers that no game is on
+	// (task.TriggerTask.Resting), so its short tick is short only while games
+	// are. Event runs never rest.
+	Rest func(now time.Time) bool
 }
 
 // RecentRun captures basic outcome data for a single job execution.
@@ -146,7 +152,10 @@ func (s *Scheduler) Register(def JobDef) error {
 	}
 
 	opts := []gocron.JobOption{gocron.WithName(def.Name)}
-	if state.sem == nil {
+	// gocron reports a run's start before the task can say it rests, so a job
+	// that rests records its own runs, as one that takes events does.
+	selfRecorded := state.sem != nil || def.Rest != nil
+	if !selfRecorded {
 		// A clock-only job: gocron reports its start and end. A job that also
 		// takes events records its clock runs inside the slot it shares with its
 		// event runs (below), so neither overwrites the other's status.
@@ -181,8 +190,18 @@ func (s *Scheduler) Register(def JobDef) error {
 				runCtx, cancel = context.WithTimeout(s.ctx, jobDef.Timeout)
 				defer cancel()
 			}
-			if state.sem == nil {
+			if jobDef.Rest != nil && jobDef.Rest(time.Now()) {
+				return nil
+			}
+			if !selfRecorded {
 				return jobDef.Task.Run(runCtx)
+			}
+			if state.sem == nil {
+				start := time.Now()
+				s.markRunning(jobDef.Name, TriggerClock)
+				err := jobDef.Task.Run(runCtx)
+				s.finish(jobDef.Name, TriggerClock, start, err)
+				return err
 			}
 			// The job also takes events: wait for an event run of it that is
 			// going, inside this tick's timeout, and record the run in the slot.

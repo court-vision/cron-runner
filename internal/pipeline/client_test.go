@@ -143,3 +143,21 @@ func TestTriggerEndpointCorrelationHeader(t *testing.T) {
 		t.Errorf("expected no %s header when the id is empty, got %q", CorrelationHeader, got[1])
 	}
 }
+
+// TestQuiet: only a live-stats answer whose data says quiet is; a run that
+// read box scores, another envelope, or a body that isn't JSON is not.
+func TestQuiet(t *testing.T) {
+	cases := map[string]bool{
+		`{"status":"success","message":"Games haven't started yet.","data":{"status":"skipped","quiet":true}}`: true,
+		`{"status":"success","message":"ok","data":{"status":"success","quiet":false,"sheet":{}}}`:             false,
+		`{"status":"success","message":"ok","data":{"status":"skipped"}}`:                                      false,
+		`{"status":"success","quiet":true}`:                                                                    false,
+		`not json`:                                                                                             false,
+		``:                                                                                                     false,
+	}
+	for body, want := range cases {
+		if got := Quiet(body); got != want {
+			t.Errorf("Quiet(%q) = %v, want %v", body, got, want)
+		}
+	}
+}
