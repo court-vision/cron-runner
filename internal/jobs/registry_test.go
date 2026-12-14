@@ -49,7 +49,7 @@ var expected = []struct {
 	timeout     time.Duration
 	endpoint    string
 }{
-	{"pre-game", "0/15 13-23,0-1 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/pre-game"},
+	{"pre-game", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/pre-game"},
 	{"live-stats", "*/5 * 16-23,0-7 * * *", true, true, 0, "/v1/internal/pipelines/live-stats"},
 	{"post-game", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/post-game"},
 	{"schedule-sync", "0 12 * * 1", false, true, 5 * time.Minute, "/v1/internal/pipelines/game-start-times?source=cdn"},
@@ -72,6 +72,7 @@ var expected = []struct {
 // requestTimeouts are the jobs whose requests may run longer than REQUEST_TIMEOUT
 // (a second in these tests): endpoints that answer only when their work is done.
 var requestTimeouts = map[string]time.Duration{
+	"pre-game":           4 * time.Minute,
 	"news":               4 * time.Minute,
 	"news-claims":        4 * time.Minute,
 	"scheduled-pickups":  150 * time.Second,
@@ -192,10 +193,6 @@ func TestScheduleNextFire(t *testing.T) {
 		from time.Time
 		want time.Time
 	}{
-		// pre-game: first slot of the day is 13:00 UTC, last is 01:45 UTC.
-		{"pre-game", utc(2026, time.December, 25, 2, 0, 0), utc(2026, time.December, 25, 13, 0, 0)},
-		{"pre-game", utc(2026, time.December, 25, 23, 50, 0), utc(2026, time.December, 26, 0, 0, 0)},
-		{"pre-game", utc(2026, time.December, 26, 1, 45, 0), utc(2026, time.December, 26, 13, 0, 0)},
 		// live-stats: 5-second cadence (resting to 15 s with no game on), off 08:00–15:59 UTC.
 		{"live-stats", utc(2026, time.November, 1, 16, 0, 0), utc(2026, time.November, 1, 16, 0, 5)},
 		{"live-stats", utc(2026, time.November, 1, 16, 0, 5), utc(2026, time.November, 1, 16, 0, 10)},
@@ -252,6 +249,7 @@ func TestScheduleNextFire(t *testing.T) {
 // eventJobs mirrors the registry's On lists: which jobs events start, and on
 // which kinds (ops.events.kind, written by the triggers in backend migrations).
 var eventJobs = map[string][]string{
+	"pre-game":          {"pre_game.due", "schedule.changed"},
 	"post-game":         {"slate.final", "post_game.due"},
 	"daily-rankings":    {"daily_rankings.due"},
 	"scheduled-pickups": {"pickup.due", "lane.due"},
@@ -286,9 +284,10 @@ func TestEventJobs(t *testing.T) {
 	if got := sched.EventJobs(); len(got) != len(eventJobs) {
 		t.Errorf("scheduler's event jobs = %v, want %v", got, eventJobs)
 	}
-	// Each pickups call is a few ESPN calls a row: four due events at most.
-	if got := sched.EventBatches(); len(got) != 1 || got["scheduled-pickups"] != 4 {
-		t.Errorf("event batches = %v, want scheduled-pickups 4 alone", got)
+	// Each pickups call is a few ESPN calls a row: four due events at most. Each
+	// pre-game team is a backend call or two: eight teams a call.
+	if got := sched.EventBatches(); len(got) != 2 || got["scheduled-pickups"] != 4 || got["pre-game"] != 8 {
+		t.Errorf("event batches = %v, want scheduled-pickups 4 and pre-game 8", got)
 	}
 }
 

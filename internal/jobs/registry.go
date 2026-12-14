@@ -34,10 +34,21 @@ import (
 // another service polls our own data. See internal/events and the "One trigger
 // runner: cron-runner" plan.
 //
-//	pre-game       Daily actions, lineup alerts. The endpoint
-//	               opens 150 min before the first tip of the NBA date. Every
-//	               15 min 13:00–01:45 UTC (9 AM–9:45 PM EDT / 8 AM–8:45 PM EST),
-//	               early enough for a noon-ET holiday matinee in either offset.
+//	pre-game       Daily actions and lineup alerts (auto-lineup), each on its
+//	               own team. Due events only, no clock: each team with either
+//	               switched on holds its next pre-game time on the bus
+//	               (pre_game.due {teams}, data-platform's look at the team):
+//	               its daily actions window opening (150 min before the first
+//	               tip), its lineup alert's (its own minutes before the tip), a
+//	               retry 15 min after a failed run while the window lasts, else
+//	               the next game day's first window. The endpoint runs what is
+//	               due on each team named, daily actions first, and answers
+//	               when done, so its request gets four minutes; at most eight
+//	               teams a call. A settings change or a team added sets the
+//	               team due at once (backend migration 0073), and a change to
+//	               the schedule (schedule.changed) or a pre_game.due naming no
+//	               team looks at every team. (Until 2026-12 a clock asked every
+//	               15 min 13:00-01:45 UTC; 49 of 52 calls a day did nothing.)
 //	live-stats     Live box scores → nba.live_player_stats. Every 5 s while a
 //	               game is on, 16:00–07:59 UTC (noon–3:59 AM EDT / 11 AM–2:59 AM
 //	               EST) so late West-coast finishes are covered in EST. The
@@ -227,6 +238,19 @@ var engineInputs = []string{
 	"box_scores.stored",
 }
 
+// preGameDue start the pre-game job: each team's next pre-game time
+// ({"teams":[id]}; data-platform sets it, backend migration 0073 sets it now on a
+// settings change), and a change to the schedule, which looks at every team.
+var preGameDue = []string{"pre_game.due", "schedule.changed"}
+
+// preGameBatch is the most teams one pre-game call takes: each is a backend call
+// or two that reads ESPN (and may write), a second apart.
+const preGameBatch = 8
+
+// preGameTimeout bounds one pre-game call: the endpoint answers once the teams
+// named are done, both automations on each.
+const preGameTimeout = 4 * time.Minute
+
 // postGameLooks start the post-game job: live stats calling the night final
 // (slate.final) and the next look each look sets (post_game.due). Both name the
 // night ({"dates":["2026-03-05"]}); the endpoint looks at each night named.
@@ -330,13 +354,18 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	news.Client = client.WithRequestTimeout(newsTimeout)
 	news.CheckStatus = true
 
+	// The pre-game endpoint answers once the teams named are done.
+	preGame := trigger("pre-game", "/v1/internal/pipelines/pre-game")
+	preGame.Client = client.WithRequestTimeout(preGameTimeout)
+
 	defs := []scheduler.JobDef{
 		{
 			Name:      "pre-game",
-			Schedule:  "0/15 13-23,0-1 * * *",
+			On:        preGameDue, // each team's own next time; no clock
+			Batch:     preGameBatch,
 			Singleton: true,
-			Timeout:   5 * time.Minute, // endpoint returns at once; pipelines run in the background
-			Task:      trigger("pre-game", "/v1/internal/pipelines/pre-game"),
+			Timeout:   preGameTimeout + time.Minute,
+			Task:      preGame,
 		},
 		{
 			Name:        "live-stats",
