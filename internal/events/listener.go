@@ -49,6 +49,8 @@ type Status struct {
 	Notifies   uint64     `json:"notifies"`
 	LastError  string     `json:"last_error,omitempty"`
 	Jobs       []string   `json:"jobs"`
+	// NextDue is when each job with a due event waiting is woken for it.
+	NextDue map[string]time.Time `json:"next_due,omitempty"`
 }
 
 // Status reports the listener's state.
@@ -66,14 +68,15 @@ func (l *Listener) Status() Status {
 		Notifies:   l.notifies,
 		LastError:  l.lastError,
 		Jobs:       jobs,
+		NextDue:    l.d.NextDue(),
 	}
 }
 
 // Run listens until ctx is cancelled: it reconnects after a lost connection
 // and catches every event job up each time it connects. The backstop tick runs
 // beside it, connected or not. It returns once every flush it started (catch-up,
-// backstop, join timers) has ended, so a run cut short by shutdown still gets
-// the drain window to finish.
+// backstop, join and due timers) has ended, so a run cut short by shutdown still
+// gets the drain window to finish; due timers not yet fired are cancelled.
 func (l *Listener) Run(ctx context.Context) {
 	backstopDone := make(chan struct{})
 	go func() {
@@ -93,6 +96,7 @@ func (l *Listener) Run(ctx context.Context) {
 		}
 	}
 	<-backstopDone
+	l.d.Stop()
 	l.d.Wait()
 	l.log.Info().Msg("events_listener_stopped")
 }

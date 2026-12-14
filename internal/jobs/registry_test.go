@@ -51,22 +51,22 @@ var expected = []struct {
 }{
 	{"pre-game", "0/15 13-23,0-1 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/pre-game"},
 	{"live-stats", "*/5 * 16-23,0-7 * * *", true, true, 0, "/v1/internal/pipelines/live-stats"},
-	{"post-game", "0/15 2-13 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/post-game"},
+	{"post-game", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/post-game"},
 	{"schedule-sync", "0 12 * * 1", false, true, 5 * time.Minute, "/v1/internal/pipelines/game-start-times?source=cdn"},
 	{"playoffs", "0 6 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/playoffs"},
 	{"preseason-market", "0 11 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/preseason-market"},
 	{"availability", "*/2 * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/availability"},
 	{"news", "*/5 * * * *", false, true, 4 * time.Minute, "/v1/internal/pipelines/news"},
-	{"daily-rankings", "0 10,15 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
+	{"daily-rankings", "CRON_TZ=America/New_York 15 3 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
 	{"news-claims", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/news-claims"},
 	{"analyst", "30 10,15 * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/analyst?if_due=true"},
-	{"scheduled-pickups", "* * * * *", false, true, 3 * time.Minute, "/v1/internal/jobs/pickups/run"},
+	{"scheduled-pickups", "", false, true, 3 * time.Minute, "/v1/internal/jobs/pickups/run"},
 	{"dime-checkins", "*/15 * * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/checkins/run"},
 	{"dime-asks", "* * * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/asks/run"},
 	{"question-retention", "20 9 * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/ai/questions/redact"},
 	{"dime-events", "", false, true, 2 * time.Minute, "/v1/internal/jobs/events/dime"},
 	{"late-scratch", "", false, true, 10 * time.Minute, "/v1/internal/jobs/events/late-scratch"},
-	{"engine-rerun", "5 7,8 * * *", false, true, 2 * time.Minute, "/v1/rerun"},
+	{"engine-rerun", "CRON_TZ=America/New_York 5 3 * * *", false, true, 2 * time.Minute, "/v1/rerun"},
 }
 
 // requestTimeouts are the jobs whose requests may run longer than REQUEST_TIMEOUT
@@ -202,17 +202,11 @@ func TestScheduleNextFire(t *testing.T) {
 		{"live-stats", utc(2026, time.November, 1, 23, 59, 55), utc(2026, time.November, 2, 0, 0, 0)},
 		{"live-stats", utc(2026, time.November, 1, 7, 59, 50), utc(2026, time.November, 1, 7, 59, 55)},
 		{"live-stats", utc(2026, time.November, 1, 7, 59, 55), utc(2026, time.November, 1, 16, 0, 0)},
-		// post-game: 02:00–13:45 UTC.
-		{"post-game", utc(2026, time.November, 1, 1, 50, 0), utc(2026, time.November, 1, 2, 0, 0)},
-		{"post-game", utc(2026, time.November, 1, 13, 45, 0), utc(2026, time.November, 2, 2, 0, 0)},
 		// schedule-sync: Mondays 12:00 UTC (2026-08-31 is a Monday).
 		{"schedule-sync", utc(2026, time.August, 25, 0, 0, 0), utc(2026, time.August, 31, 12, 0, 0)},
 		{"schedule-sync", utc(2026, time.August, 31, 12, 0, 0), utc(2026, time.September, 7, 12, 0, 0)},
 		// playoffs: once daily.
 		{"playoffs", utc(2026, time.April, 20, 6, 0, 0), utc(2026, time.April, 21, 6, 0, 0)},
-		// scheduled-pickups: every minute, no quiet hours.
-		{"scheduled-pickups", utc(2026, time.November, 1, 12, 0, 30), utc(2026, time.November, 1, 12, 1, 0)},
-		{"scheduled-pickups", utc(2026, time.November, 1, 23, 59, 0), utc(2026, time.November, 2, 0, 0, 0)},
 		// availability: even minutes only, all day (the endpoint's slots count on it).
 		{"availability", utc(2026, time.November, 1, 12, 0, 0), utc(2026, time.November, 1, 12, 2, 0)},
 		{"availability", utc(2026, time.November, 1, 12, 1, 0), utc(2026, time.November, 1, 12, 2, 0)},
@@ -225,10 +219,16 @@ func TestScheduleNextFire(t *testing.T) {
 		{"news", utc(2026, time.November, 1, 12, 0, 0), utc(2026, time.November, 1, 12, 5, 0)},
 		{"news", utc(2026, time.November, 1, 12, 7, 30), utc(2026, time.November, 1, 12, 10, 0)},
 		{"news", utc(2026, time.November, 1, 23, 58, 0), utc(2026, time.November, 2, 0, 0, 0)},
-		// daily-rankings: its event is post_game.finished; the clock ticks are fallbacks at 10:00 and 15:00 UTC.
-		{"daily-rankings", utc(2026, time.December, 9, 8, 45, 0), utc(2026, time.December, 9, 10, 0, 0)},
-		{"daily-rankings", utc(2026, time.December, 9, 10, 0, 0), utc(2026, time.December, 9, 15, 0, 0)},
-		{"daily-rankings", utc(2026, time.December, 9, 15, 0, 0), utc(2026, time.December, 10, 10, 0, 0)},
+		// daily-rankings: 3:15 AM ET whatever the offset (08:15 UTC in EST, 07:15 UTC
+		// in EDT); its later tries are its own due events.
+		{"daily-rankings", utc(2026, time.December, 9, 8, 0, 0), utc(2026, time.December, 9, 8, 15, 0)},
+		{"daily-rankings", utc(2026, time.December, 9, 8, 15, 0), utc(2026, time.December, 10, 8, 15, 0)},
+		{"daily-rankings", utc(2027, time.March, 13, 8, 15, 0), utc(2027, time.March, 14, 7, 15, 0)},     // spring forward
+		{"daily-rankings", utc(2026, time.October, 31, 7, 15, 0), utc(2026, time.November, 1, 8, 15, 0)}, // fall back
+		// engine-rerun: the day turning, 3:05 AM ET.
+		{"engine-rerun", utc(2026, time.December, 9, 7, 5, 0), utc(2026, time.December, 9, 8, 5, 0)},
+		{"engine-rerun", utc(2026, time.December, 9, 8, 5, 0), utc(2026, time.December, 10, 8, 5, 0)},
+		{"engine-rerun", utc(2027, time.April, 1, 6, 0, 0), utc(2027, time.April, 1, 7, 5, 0)},
 		// analyst: its event is boards.stored; the clock ticks at 10:30 and 15:30 UTC start a run a failed one left due.
 		{"analyst", utc(2026, time.December, 10, 10, 0, 0), utc(2026, time.December, 10, 10, 30, 0)},
 		{"analyst", utc(2026, time.December, 10, 10, 30, 0), utc(2026, time.December, 10, 15, 30, 0)},
@@ -260,13 +260,15 @@ func TestScheduleNextFire(t *testing.T) {
 // eventJobs mirrors the registry's On lists: which jobs events start, and on
 // which kinds (ops.events.kind, written by the triggers in backend migrations).
 var eventJobs = map[string][]string{
-	"daily-rankings": {"post_game.finished"},
-	"news-claims":    {"news.stored"},
-	"analyst":        {"boards.stored"},
-	"dime-events":    {"news.stored", "verdict.reaction"},
-	"late-scratch":   {"verdict.reaction"},
+	"post-game":         {"slate.final", "post_game.due"},
+	"daily-rankings":    {"daily_rankings.due"},
+	"scheduled-pickups": {"pickup.due", "lane.due"},
+	"news-claims":       {"news.stored"},
+	"analyst":           {"boards.stored"},
+	"dime-events":       {"news.stored", "verdict.reaction"},
+	"late-scratch":      {"verdict.reaction"},
 	"engine-rerun": {
-		"post_game.finished", "verdict.changed", "note.changed",
+		"game_logs.stored", "verdict.changed", "note.changed",
 		"schedule.changed", "player_team.changed", "projections.stored", "box_scores.stored",
 	},
 }
@@ -289,6 +291,10 @@ func TestEventJobs(t *testing.T) {
 	}
 	if got := sched.EventJobs(); len(got) != len(eventJobs) {
 		t.Errorf("scheduler's event jobs = %v, want %v", got, eventJobs)
+	}
+	// Each pickups call is a few ESPN calls a row: four due events at most.
+	if got := sched.EventBatches(); len(got) != 1 || got["scheduled-pickups"] != 4 {
+		t.Errorf("event batches = %v, want scheduled-pickups 4 alone", got)
 	}
 }
 

@@ -26,7 +26,10 @@ type JobDef struct {
 	// events listener (internal/events) runs it through RunEvents with the
 	// events in its request body. A job with On never runs twice at once:
 	// a clock tick that meets an event run waits for it, and the other way round.
-	On        []string
+	On []string
+	// Batch is the most events one event run carries (0: the listener's
+	// default, 200). A job whose every event is real work keeps it small.
+	Batch     int
 	Task      task.Task
 	Singleton bool          // if true, a new run is dropped if the previous is still running
 	Timeout   time.Duration // 0 = no timeout; cancels the job's context when exceeded
@@ -339,6 +342,19 @@ func (s *Scheduler) EventJobs() map[string][]string {
 	for name, st := range s.states {
 		if len(st.def.On) > 0 {
 			out[name] = append([]string(nil), st.def.On...)
+		}
+	}
+	return out
+}
+
+// EventBatches maps each job that takes events and sets Batch to it.
+func (s *Scheduler) EventBatches() map[string]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]int)
+	for name, st := range s.states {
+		if len(st.def.On) > 0 && st.def.Batch > 0 {
+			out[name] = st.def.Batch
 		}
 	}
 	return out
