@@ -13,9 +13,9 @@ import (
 )
 
 // TestListenerAgainstPostgres runs the listener on a real database that has the
-// backend's migrations applied (0066: ops.events and the pipeline_batches
-// trigger). Set CRON_RUNNER_TEST_DATABASE_URL to run it; it is skipped otherwise.
-// It truncates ops.events and ops.events_handled.
+// backend's migrations applied (0066: ops.events and ops.emit_event). Set
+// CRON_RUNNER_TEST_DATABASE_URL to run it; it is skipped otherwise. It
+// truncates ops.events and ops.events_handled.
 func TestListenerAgainstPostgres(t *testing.T) {
 	url := os.Getenv("CRON_RUNNER_TEST_DATABASE_URL")
 	if url == "" {
@@ -33,7 +33,7 @@ func TestListenerAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An event written while nobody listened: caught up at connect.
-	if _, err := db.Exec(ctx, `SELECT ops.emit_event('post_game.finished', '{"dates": ["2026-12-07"]}')`); err != nil {
+	if _, err := db.Exec(ctx, `SELECT ops.emit_event('slate.final', '{"dates": ["2026-12-07"]}')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -43,7 +43,7 @@ func TestListenerAgainstPostgres(t *testing.T) {
 	}
 	defer store.Close()
 	runner := newFakeRunner()
-	d := NewDispatcher(store, runner, map[string][]string{"daily-rankings": {"post_game.finished"}}, zerolog.New(io.Discard))
+	d := NewDispatcher(store, runner, map[string][]string{"daily-rankings": {"slate.final"}}, zerolog.New(io.Discard))
 	d.join = 50 * time.Millisecond
 	l := NewListener(url, d, store, zerolog.New(io.Discard))
 	lctx, stop := context.WithCancel(ctx)
@@ -56,15 +56,9 @@ func TestListenerAgainstPostgres(t *testing.T) {
 		t.Error("status not connected")
 	}
 
-	// A post-game batch that finishes: the trigger's event, notified, sent once.
-	var batch string
-	err = db.QueryRow(ctx, `INSERT INTO nba.pipeline_batches (id, category, nba_date, triggered_at, decision, reason, forced, pipelines, alerted)
-		VALUES (gen_random_uuid(), 'post_game', '2026-12-08', now(), 'dispatched', 'due', false, '{}', false) RETURNING id::text`).Scan(&batch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Exec(context.Background(), "DELETE FROM nba.pipeline_batches WHERE id = $1", batch)
-	if _, err := db.Exec(ctx, "UPDATE nba.pipeline_batches SET completed_at = now() WHERE id = $1", batch); err != nil {
+	// An event written while it listens: notified at commit, sent once. (Until
+	// backend migration 0072 a post-game batch's trigger wrote it.)
+	if _, err := db.Exec(ctx, `SELECT ops.emit_event('slate.final', '{"dates": ["2026-12-08"]}')`); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { return len(runner.callsOf("daily-rankings")) == 2 }, "notified call")
@@ -75,24 +69,23 @@ func TestListenerAgainstPostgres(t *testing.T) {
 	}
 	// The dispatcher marks a call's events handled after the call returns.
 	waitFor(t, func() bool {
-		left, err := store.Unhandled(ctx, "daily-rankings", []string{"post_game.finished"}, CatchUp, Batch)
+		left, err := store.Unhandled(ctx, "daily-rankings", []string{"slate.final"}, CatchUp, Batch)
 		return err == nil && len(left) == 0
 	}, "both events handled")
-	// What the endpoint was sent: the trigger's keys
+	// What the endpoint was sent: the event's keys
 	var keys []byte
 	if err := db.QueryRow(ctx, "SELECT keys FROM ops.events WHERE id = 2").Scan(&keys); err != nil {
 		t.Fatal(err)
 	}
 	var k struct {
-		Dates   []string `json:"dates"`
-		Batches []string `json:"batches"`
+		Dates []string `json:"dates"`
 	}
-	if err := json.Unmarshal(keys, &k); err != nil || len(k.Dates) != 1 || k.Dates[0] != "2026-12-08" || k.Batches[0] != batch {
+	if err := json.Unmarshal(keys, &k); err != nil || len(k.Dates) != 1 || k.Dates[0] != "2026-12-08" {
 		t.Errorf("keys = %s", keys)
 	}
 
 	// Another job is still owed both: handled is per job.
-	other, err := store.Unhandled(ctx, "engine", []string{"post_game.finished"}, CatchUp, Batch)
+	other, err := store.Unhandled(ctx, "engine", []string{"slate.final"}, CatchUp, Batch)
 	if err != nil || len(other) != 2 {
 		t.Errorf("engine's unhandled = %v (%v), want both events", other, err)
 	}

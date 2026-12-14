@@ -61,8 +61,8 @@ var expected = []struct {
 	{"news-claims", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/news-claims"},
 	{"analyst", "30 10,15 * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/analyst?if_due=true"},
 	{"scheduled-pickups", "", false, true, 3 * time.Minute, "/v1/internal/jobs/pickups/run"},
-	{"dime-checkins", "*/15 * * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/checkins/run"},
-	{"dime-asks", "* * * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/asks/run"},
+	{"dime-checkins", "", false, true, 2 * time.Minute, "/v1/internal/jobs/checkins/run"},
+	{"dime-asks", "", false, true, 2 * time.Minute, "/v1/internal/jobs/asks/run"},
 	{"question-retention", "20 9 * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/ai/questions/redact"},
 	{"dime-events", "", false, true, 2 * time.Minute, "/v1/internal/jobs/events/dime"},
 	{"late-scratch", "", false, true, 10 * time.Minute, "/v1/internal/jobs/events/late-scratch"},
@@ -211,10 +211,6 @@ func TestScheduleNextFire(t *testing.T) {
 		{"availability", utc(2026, time.November, 1, 12, 0, 0), utc(2026, time.November, 1, 12, 2, 0)},
 		{"availability", utc(2026, time.November, 1, 12, 1, 0), utc(2026, time.November, 1, 12, 2, 0)},
 		{"availability", utc(2026, time.November, 1, 23, 58, 30), utc(2026, time.November, 2, 0, 0, 0)},
-		// dime-checkins: on the quarter hour, all day (the check-ins' windows open on one).
-		{"dime-checkins", utc(2026, time.November, 1, 12, 0, 0), utc(2026, time.November, 1, 12, 15, 0)},
-		{"dime-checkins", utc(2026, time.November, 1, 13, 59, 0), utc(2026, time.November, 1, 14, 0, 0)},
-		{"dime-checkins", utc(2026, time.November, 1, 23, 50, 0), utc(2026, time.November, 2, 0, 0, 0)},
 		// news: on every fifth minute, all day (the data-platform counts its ticks in 5-minute slots).
 		{"news", utc(2026, time.November, 1, 12, 0, 0), utc(2026, time.November, 1, 12, 5, 0)},
 		{"news", utc(2026, time.November, 1, 12, 7, 30), utc(2026, time.November, 1, 12, 10, 0)},
@@ -233,10 +229,6 @@ func TestScheduleNextFire(t *testing.T) {
 		{"analyst", utc(2026, time.December, 10, 10, 0, 0), utc(2026, time.December, 10, 10, 30, 0)},
 		{"analyst", utc(2026, time.December, 10, 10, 30, 0), utc(2026, time.December, 10, 15, 30, 0)},
 		{"analyst", utc(2026, time.December, 10, 15, 30, 0), utc(2026, time.December, 11, 10, 30, 0)},
-		// dime-asks: every minute, no quiet hours (an ask is saved to the minute).
-		{"dime-asks", utc(2026, time.November, 1, 12, 0, 30), utc(2026, time.November, 1, 12, 1, 0)},
-		{"dime-asks", utc(2026, time.November, 2, 2, 29, 0), utc(2026, time.November, 2, 2, 30, 0)},
-		{"dime-asks", utc(2026, time.November, 1, 23, 59, 0), utc(2026, time.November, 2, 0, 0, 0)},
 		// question-retention: once a day at 09:20 UTC.
 		{"question-retention", utc(2026, time.December, 11, 9, 0, 0), utc(2026, time.December, 11, 9, 20, 0)},
 		{"question-retention", utc(2026, time.December, 11, 9, 20, 0), utc(2026, time.December, 12, 9, 20, 0)},
@@ -263,6 +255,8 @@ var eventJobs = map[string][]string{
 	"post-game":         {"slate.final", "post_game.due"},
 	"daily-rankings":    {"daily_rankings.due"},
 	"scheduled-pickups": {"pickup.due", "lane.due"},
+	"dime-checkins":     {"checkin.due", "checkin.stale", "schedule.changed"},
+	"dime-asks":         {"ask.due"},
 	"news-claims":       {"news.stored"},
 	"analyst":           {"boards.stored"},
 	"dime-events":       {"news.stored", "verdict.reaction"},
