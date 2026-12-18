@@ -179,7 +179,10 @@ import (
 //	               news feed stored items of the kinds it reads, about a player
 //	               on a team; backend migration 0075) starts it, and the
 //	               endpoint asks nothing when nothing is unread, the reader is
-//	               off or the month's cap is spent. It answers when the run is done (a few
+//	               off or the month's cap is spent. A run that leaves work (its
+//	               cap, its time budget, a failed request) sets news.to_read due
+//	               again for itself, 5 minutes on (30 when it got nothing done);
+//	               one that leaves none drops it. It answers when the run is done (a few
 //	               requests to an outside model, one after another), so its
 //	               request gets the job's time, and a run that failed is
 //	               reported failed though it answered 200 (its events are sent
