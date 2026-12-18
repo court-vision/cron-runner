@@ -53,8 +53,9 @@ var expected = []struct {
 	{"live-stats", "*/5 * 16-23,0-7 * * *", true, true, 0, "/v1/internal/pipelines/live-stats"},
 	{"post-game", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/post-game"},
 	{"schedule-sync", "0 12 * * 1", false, true, 5 * time.Minute, "/v1/internal/pipelines/game-start-times?source=cdn"},
-	{"playoffs", "0 6 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/playoffs"},
-	{"preseason-market", "0 11 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/preseason-market"},
+	{"playoffs", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/playoffs"},
+	{"preseason-market", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/preseason-market"},
+	{"player-profiles", "55 10 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/player-profiles"},
 	{"availability", "*/2 * * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/availability"},
 	{"news", "*/5 * * * *", false, true, 4 * time.Minute, "/v1/internal/pipelines/news"},
 	{"daily-rankings", "CRON_TZ=America/New_York 15 3 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
@@ -202,8 +203,9 @@ func TestScheduleNextFire(t *testing.T) {
 		// schedule-sync: Mondays 12:00 UTC (2026-08-31 is a Monday).
 		{"schedule-sync", utc(2026, time.August, 25, 0, 0, 0), utc(2026, time.August, 31, 12, 0, 0)},
 		{"schedule-sync", utc(2026, time.August, 31, 12, 0, 0), utc(2026, time.September, 7, 12, 0, 0)},
-		// playoffs: once daily.
-		{"playoffs", utc(2026, time.April, 20, 6, 0, 0), utc(2026, time.April, 21, 6, 0, 0)},
+		// player-profiles: once a day at 10:55 UTC, before the preseason snapshot's 11:00 look.
+		{"player-profiles", utc(2026, time.August, 15, 10, 0, 0), utc(2026, time.August, 15, 10, 55, 0)},
+		{"player-profiles", utc(2026, time.August, 15, 10, 55, 0), utc(2026, time.August, 16, 10, 55, 0)},
 		// availability: even minutes only, all day (the endpoint's slots count on it).
 		{"availability", utc(2026, time.November, 1, 12, 0, 0), utc(2026, time.November, 1, 12, 2, 0)},
 		{"availability", utc(2026, time.November, 1, 12, 1, 0), utc(2026, time.November, 1, 12, 2, 0)},
@@ -255,9 +257,11 @@ var eventJobs = map[string][]string{
 	"scheduled-pickups": {"pickup.due", "lane.due"},
 	"dime-checkins":     {"checkin.due", "checkin.stale", "schedule.changed"},
 	"dime-asks":         {"ask.due"},
-	"news-claims":       {"news.stored"},
+	"news-claims":       {"news.to_read"},
 	"analyst":           {"boards.stored"},
-	"dime-events":       {"news.stored", "verdict.reaction"},
+	"dime-events":       {"dime.news", "dime.verdicts"},
+	"playoffs":          {"playoffs.due"},
+	"preseason-market":  {"preseason_market.due"},
 	"late-scratch":      {"verdict.reaction"},
 	"engine-rerun": {
 		"game_logs.stored", "verdict.changed", "note.changed",
