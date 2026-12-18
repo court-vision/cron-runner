@@ -33,8 +33,8 @@ func EventsFrom(ctx context.Context) []Event {
 	return events
 }
 
-// eventBody is what an endpoint receives on an event run. Endpoints stay
-// self-gating, so one that has no use for the events can ignore the body.
+// eventBody is what an endpoint receives on an event run. An endpoint that has
+// no use for the events can ignore the body.
 type eventBody struct {
 	Trigger string  `json:"trigger"`
 	Events  []Event `json:"events"`
