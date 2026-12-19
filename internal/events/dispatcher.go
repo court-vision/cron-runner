@@ -15,8 +15,8 @@
 //   - on the backstop tick (every 10 minutes), every event job.
 //
 // A run that succeeds marks its events handled for that job. One that fails
-// leaves them, and the backstop sends them again. Endpoints are self-gating,
-// so an event sent twice costs a check and nothing else. Events past the
+// leaves them, and the backstop sends them again. Endpoints answer an event
+// they already acted on with nothing done, so one sent twice costs a check. Events past the
 // catch-up window (24 h) are not sent, and those past 14 days are deleted
 // once a day.
 //

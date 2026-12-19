@@ -20,11 +20,14 @@ import (
 // switch. When WithSeconds is true the expression has six fields and the first
 // field is seconds.
 //
-// Every endpoint here is self-gating on the data-platform side: it inspects the
-// game schedule, pipeline-run history and time windows and returns HTTP 200
-// immediately ("no games", "outside window", "already ran") when there is
-// nothing to do. Firing a job outside its useful window, or all summer, is
-// harmless. The cron-runner never decides whether to run — only when to ask.
+// A call should be one that has work (James, 2026-12-13: "there should be no
+// concept of a no-op event"). Clocks are for outside sources only (the NBA,
+// ESPN, the news feeds), which can't tell us when they change, and for the day
+// turning; everything else is an event, recorded only when a job has something
+// to do with it, or a due time the endpoint itself set for its next look. An
+// endpoint still checks what it is asked (a window, a game, a lock) and answers
+// 200 with nothing done when the moment has passed, but that is the exception
+// it guards against, not how a job finds out whether there is work.
 //
 // A job is started by its clock (Schedule), by events (On), or both. An event
 // is a write to our own tables: a trigger adds a row to ops.events and
@@ -76,14 +79,29 @@ import (
 //	schedule-sync  Refreshes future rows of nba.games (tip-off times, moved or
 //	               postponed games) from the NBA CDN schedule feed. Mondays
 //	               12:00 UTC (8 AM EDT / 7 AM EST).
-//	playoffs       Playoff bracket / series standings → nba.playoff_series.
-//	               Daily 06:00 UTC (2 AM EDT / 1 AM EST), after the last game.
+//	playoffs       Playoff bracket / series standings → nba.playoff_series,
+//	               then the postseason's games and box scores. Due events only,
+//	               no clock: the endpoint sets its own next look (playoffs.due,
+//	               data-platform's services/calendar_looks.py): 06:00 UTC (2 AM
+//	               EDT) each morning whose night is in the postseason, before
+//	               it the first postseason morning, otherwise in 30 days.
+//	               (Until 2026-12 a daily clock all year; the postseason is
+//	               about 75 of its 365 calls.)
 //	preseason-market  Draft-market snapshot (ESPN draft ranks, ADP, auction
 //	               values — and stat projections once ESPN publishes them) →
-//	               nba.draft_market / nba.player_projections. Daily 11:00 UTC
-//	               (7 AM EDT / 6 AM EST). The endpoint no-ops outside the
-//	               Aug 15–Oct 31 draft-prep window and while the public league
-//	               has not rolled to the target season.
+//	               nba.draft_market / nba.player_projections, then Court
+//	               Vision's own preseason projection. Due events only, no
+//	               clock: the endpoint sets its own next look
+//	               (preseason_market.due): 11:00 UTC (7 AM EDT) each day of the
+//	               Aug 15–Oct 31 draft-prep window, else the window's next
+//	               opening. (Until 2026-12 a daily clock all year, 78 of 365
+//	               calls in the window.)
+//	player-profiles  Every active player's team and profile → nba.player_profiles
+//	               and a new player's nba.players row (one NBA call). Daily
+//	               10:55 UTC, before the preseason snapshot in its window: the
+//	               only daily read of who plays where (an outside source, so a
+//	               clock). (Until 2026-12 the first link of the preseason-market
+//	               call.)
 //	scheduled-pickups  The executor for usr.scheduled_pickups and stream lanes:
 //	               the backend makes the pickups and lane decisions named and
 //	               emails each owner the outcome. Due events only, no clock: each
@@ -121,9 +139,10 @@ import (
 //	               found nothing due; until step 3 through the data platform.)
 //	news           The news feed: ESPN's injury notes, Rotowire and a third of the
 //	               ESPN per-player watch set every tick, RealGM one tick in three,
-//	               into nba.news_items; new items about rostered players go to
-//	               Dime's event check-ins. Every 5 minutes, all day; the
+//	               into nba.news_items. Every 5 minutes, all day; the
 //	               data-platform counts ticks in 5-minute slots, so keep */5.
+//	               What an item starts is an event: news.to_read for the news
+//	               reader, dime.news for Dime (below).
 //	daily-rankings  The morning's live projection (every player's line for each
 //	               game left, nba.player_projections source cv_live), then
 //	               Court Vision's two standard boards built on it and ESPN's
@@ -156,10 +175,14 @@ import (
 //	               database. Registered only when FEATURES_SERVER_ENDPOINT is set.
 //	news-claims    The news reader (Jev, in shadow): what each new injury,
 //	               availability or lineup item says about its players' next game,
-//	               stored in nba.news_claims. Events only: a news.stored event
-//	               (an item the news feed stored) starts it, and the endpoint
-//	               asks nothing when nothing is unread, the reader is off or the
-//	               month's cap is spent. It answers when the run is done (a few
+//	               stored in nba.news_claims. Events only: news.to_read (the
+//	               news feed stored items of the kinds it reads, about a player
+//	               on a team; backend migration 0075) starts it, and the
+//	               endpoint asks nothing when nothing is unread, the reader is
+//	               off or the month's cap is spent. A run that leaves work (its
+//	               cap, its time budget, a failed request) sets news.to_read due
+//	               again for itself, 5 minutes on (30 when it got nothing done);
+//	               one that leaves none drops it. It answers when the run is done (a few
 //	               requests to an outside model, one after another), so its
 //	               request gets the job's time, and a run that failed is
 //	               reported failed though it answered 200 (its events are sent
@@ -174,13 +197,18 @@ import (
 //	               no boards.stored (backend migration 0071), so its run does
 //	               not start it again. (Until step 2 the morning build started
 //	               it, and each later morning tick again.)
-//	dime-events    Dime's event check-ins: a news item stored (news.stored) or a
-//	               late scratch (verdict.reaction, the availability run's own
-//	               record of a verdict change for a game not yet tipped) becomes
-//	               an event on every team Dime runs that rosters the player.
+//	dime-events    Dime's event check-ins: news about a player (dime.news) or a
+//	               late scratch (dime.verdicts, the changes of the availability
+//	               run's verdict.reaction) becomes an event on every team Dime
+//	               runs that rosters the player. Both are recorded only for
+//	               players on the roster of a team that takes Dime's events, as
+//	               Dime last read it (backend migration 0075), and news only of
+//	               the kinds Dime reacts to, written in the last three hours.
 //	               POST /v1/internal/jobs/events/dime on the backend API; an
 //	               event sent twice records nothing new. Events only.
-//	               Registered only when BACKEND_INTERNAL_URL is set.
+//	               Registered only when BACKEND_INTERNAL_URL is set. (Until
+//	               2026-12 every stored item and every verdict.reaction: 125 of
+//	               125 calls on Dec 17 recorded nothing.)
 //	late-scratch   The late-scratch swap: each verdict.reaction change is
 //	               answered on every team whose Late scratches level is notify
 //	               or act (bench him, or start him), in the order the verdicts
@@ -264,9 +292,20 @@ var morningBuildDue = []string{"daily_rankings.due"}
 // written in New York time so daylight saving moves them with it.
 const dayTurnET = "CRON_TZ=America/New_York "
 
-// newsInputs are what the news feed stores: each item it adds to nba.news_items
-// (backend migration 0067).
-var newsInputs = []string{"news.stored"}
+// newsToRead are the items the news reader reads, recorded by the news feed
+// with them (backend migration 0075; news.stored, every item, before it).
+var newsToRead = []string{"news.to_read"}
+
+// dimeInputs are Dime's own kinds (backend migration 0075): news about a player
+// on a roster a team listens on, of the kinds Dime reacts to (dime.news
+// {items}), and the changes of a verdict.reaction about such players
+// (dime.verdicts {players, changes}).
+var dimeInputs = []string{"dime.news", "dime.verdicts"}
+
+// preseasonDue and playoffsDue are the calendar jobs' own next looks, set by
+// their endpoints (data-platform's services/calendar_looks.py).
+var preseasonDue = []string{"preseason_market.due"}
+var playoffsDue = []string{"playoffs.due"}
 
 // lateScratches are the availability run's own record of the verdict changes a
 // late scratch answers (recorded with ops.emit_event in its write).
@@ -391,17 +430,24 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		},
 		{
 			Name:      "playoffs",
-			Schedule:  "0 6 * * *", // 06:00 UTC = 2 AM EDT / 1 AM EST — refresh bracket after games finish
+			On:        playoffsDue, // postseason mornings at 06:00 UTC; the endpoint sets each next look
 			Singleton: true,
 			Timeout:   5 * time.Minute,
 			Task:      trigger("playoffs", "/v1/internal/pipelines/playoffs"),
 		},
 		{
 			Name:      "preseason-market",
-			Schedule:  "0 11 * * *", // 11:00 UTC = 7 AM EDT / 6 AM EST — daily draft-prep snapshot; endpoint self-gates
+			On:        preseasonDue, // 11:00 UTC each day of Aug 15–Oct 31; the endpoint sets each next look
 			Singleton: true,
 			Timeout:   5 * time.Minute,
 			Task:      trigger("preseason-market", "/v1/internal/pipelines/preseason-market"),
+		},
+		{
+			Name:      "player-profiles",
+			Schedule:  "55 10 * * *", // 10:55 UTC, daily: who plays where (an outside source), before the preseason snapshot
+			Singleton: true,
+			Timeout:   5 * time.Minute,
+			Task:      trigger("player-profiles", "/v1/internal/pipelines/player-profiles"),
 		},
 		{
 			Name:      "availability",
@@ -435,7 +481,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	defs = append(defs,
 		scheduler.JobDef{
 			Name:      "news-claims",
-			On:        newsInputs,
+			On:        newsToRead,
 			Singleton: true,
 			Timeout:   newsTimeout + time.Minute,
 			Task:      claims,
@@ -498,7 +544,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		defs = append(defs,
 			scheduler.JobDef{
 				Name:      "dime-events",
-				On:        append(append([]string{}, newsInputs...), lateScratches...),
+				On:        dimeInputs,
 				Singleton: true,
 				Timeout:   2 * time.Minute,
 				Task:      dime,
