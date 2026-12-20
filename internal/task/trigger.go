@@ -76,7 +76,8 @@ func (t *TriggerTask) Run(ctx context.Context) error {
 
 	// An event run sends the events that started it; a clock run sends no body.
 	var body []byte
-	if events := EventsFrom(ctx); len(events) > 0 {
+	events := EventsFrom(ctx)
+	if len(events) > 0 {
 		b, err := EventBody(events)
 		if err != nil {
 			return fmt.Errorf("encode events: %w", err)
@@ -127,6 +128,7 @@ func (t *TriggerTask) Run(ctx context.Context) error {
 			result.Attempts,
 			errMsg,
 			result.ResponseBody,
+			len(events) == 0, // a clock tick (or a run by hand): only these ping the heartbeat
 		)
 	}
 

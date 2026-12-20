@@ -1,11 +1,13 @@
 package reporter
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -121,5 +123,158 @@ func TestSendRetriesOnTransportError(t *testing.T) {
 	r.send(sampleReport())
 	if calls != 2 {
 		t.Errorf("sent %d requests, want 2 (one retry after the transport error)", calls)
+	}
+}
+
+// TestHeartbeat: a success report that reached the data-platform pings the
+// heartbeat, at most once a heartbeatEvery; a failure report, a report the
+// data-platform refused and an unset URL never ping.
+func TestHeartbeat(t *testing.T) {
+	var beats atomic.Int32
+	monitor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			t.Errorf("heartbeat method = %s, want GET", req.Method)
+		}
+		beats.Add(1)
+	}))
+	t.Cleanup(monitor.Close)
+
+	status := http.StatusCreated
+	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(status) })
+	r.client = monitor.Client() // trusts the monitor's certificate; plain http to the data-platform still works
+	success := sampleReport()
+	success.Result = "success"
+	success.FromClock = true
+
+	r.send(success) // heartbeat off: nothing
+	if got := beats.Load(); got != 0 {
+		t.Fatalf("beats with no URL = %d, want 0", got)
+	}
+
+	if err := r.SetHeartbeat(monitor.URL + "/ping/secret"); err != nil {
+		t.Fatalf("SetHeartbeat(https) = %v", err)
+	}
+	r.send(sampleReport()) // a failure report
+	if got := beats.Load(); got != 0 {
+		t.Fatalf("beats after a failure report = %d, want 0", got)
+	}
+
+	fromEvents := success
+	fromEvents.FromClock = false
+	r.send(fromEvents) // an event run: the listener alone must not keep the monitor quiet
+	if got := beats.Load(); got != 0 {
+		t.Fatalf("beats after an event run = %d, want 0", got)
+	}
+
+	r.send(success)
+	r.send(success) // inside the minute
+	if got := beats.Load(); got != 1 {
+		t.Fatalf("beats after two successes in a minute = %d, want 1", got)
+	}
+
+	r.heartbeatEvery = 0 // the minute has passed
+	status = http.StatusUnprocessableEntity
+	r.send(success) // the data-platform refused the report
+	if got := beats.Load(); got != 1 {
+		t.Fatalf("beats after a refused report = %d, want 1", got)
+	}
+	status = http.StatusCreated
+	r.send(success)
+	if got := beats.Load(); got != 2 {
+		t.Fatalf("beats once the minute passed = %d, want 2", got)
+	}
+}
+
+// TestHeartbeatNeedsHTTPS: the URL is the monitor's credential, so anything but
+// https leaves the heartbeat off.
+func TestHeartbeatNeedsHTTPS(t *testing.T) {
+	for _, raw := range []string{"http://uptime.example/ping/secret", "uptime.example/ping", "https://", "::"} {
+		r := New("http://dp.invalid", "t", zerolog.New(io.Discard))
+		if err := r.SetHeartbeat(raw); err == nil {
+			t.Errorf("SetHeartbeat(%q) = nil, want an error", raw)
+		}
+		if r.heartbeatURL != "" {
+			t.Errorf("SetHeartbeat(%q) turned the heartbeat on", raw)
+		}
+	}
+}
+
+// TestHeartbeatRefusesARedirectToHTTP and never logs the URL: a redirect off
+// https is not followed, and the failure names the monitor's host only.
+func TestHeartbeatRefusesARedirectToHTTP(t *testing.T) {
+	var plain atomic.Int32
+	insecure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { plain.Add(1) }))
+	t.Cleanup(insecure.Close)
+	monitor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, insecure.URL+"/ping/secret", http.StatusFound)
+	}))
+	t.Cleanup(monitor.Close)
+
+	var logs bytes.Buffer
+	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusCreated) })
+	r.log = zerolog.New(&logs)
+	r.client = monitor.Client()
+	if err := r.SetHeartbeat(monitor.URL + "/ping/secret"); err != nil {
+		t.Fatal(err)
+	}
+	success := sampleReport()
+	success.Result = "success"
+	success.FromClock = true
+	r.send(success)
+
+	if got := plain.Load(); got != 0 {
+		t.Fatalf("plain-http pings = %d, want 0", got)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "heartbeat_failed") || strings.Contains(out, "secret") {
+		t.Fatalf("log = %q: want heartbeat_failed without the URL's path", out)
+	}
+}
+
+// TestHeartbeatFailureIsQuiet: a monitor that is down never blocks or fails a
+// report, and its log line carries no part of the URL but the host.
+func TestHeartbeatFailureIsQuiet(t *testing.T) {
+	var logs bytes.Buffer
+	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusCreated) })
+	r.log = zerolog.New(&logs)
+	if err := r.SetHeartbeat("https://127.0.0.1:1/ping/secret?token=secret"); err != nil {
+		t.Fatal(err)
+	}
+	success := sampleReport()
+	success.Result = "success"
+	success.FromClock = true
+	r.send(success) // returns; the failed ping is only logged
+
+	out := logs.String()
+	if !strings.Contains(out, "heartbeat_failed") || !strings.Contains(out, "127.0.0.1:1") || strings.Contains(out, "secret") {
+		t.Fatalf("log = %q: want heartbeat_failed naming the host only", out)
+	}
+}
+
+// TestHeartbeatNeverLogsAMalformedRedirect: Go quotes a Location header it
+// can't parse in its error, and a monitor's redirect may repeat the URL's
+// secret part; the log line must not carry it.
+func TestHeartbeatNeverLogsAMalformedRedirect(t *testing.T) {
+	monitor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Location", "https://uptime.example/ping/secret%zz?token=secret")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(monitor.Close)
+
+	var logs bytes.Buffer
+	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusCreated) })
+	r.log = zerolog.New(&logs)
+	r.client = monitor.Client()
+	if err := r.SetHeartbeat(monitor.URL + "/ping/secret"); err != nil {
+		t.Fatal(err)
+	}
+	success := sampleReport()
+	success.Result = "success"
+	success.FromClock = true
+	r.send(success)
+
+	out := logs.String()
+	if !strings.Contains(out, "heartbeat_failed") || strings.Contains(out, "secret") {
+		t.Fatalf("log = %q: want heartbeat_failed without the redirect's text", out)
 	}
 }
