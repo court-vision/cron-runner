@@ -239,6 +239,19 @@ import (
 //	               next day's tries again). Registered only when
 //	               BACKEND_INTERNAL_URL is set. (Until step 3 each API worker ran
 //	               it in a loop of its own.)
+//	data-quality   The morning check: the data platform's quality suite (every
+//	               table's structure, last night's tables against each other,
+//	               and whether each pipeline ran when it was due), whose
+//	               failures go to the owners as ops alerts: each critical check
+//	               that failed pushes, and the warning checks that failed go in
+//	               one email (triggered_by=cron-runner; a run by hand sends no
+//	               list). One clock, 7:00 AM ET (CRON_TZ): the day has turned and
+//	               last night's work is due, so every morning has a night to
+//	               check. POST /v1/internal/quality/run on the data platform; it
+//	               answers when the checks are done (seconds). (Until 2026-12 a
+//	               GitHub Actions schedule meant for 11:00 UTC that fired
+//	               anywhere from 02:00 to 20:00 UTC, and only critical checks
+//	               ever alerted, to a webhook that was never set.)
 
 // newsTimeout bounds a news tick, its request included: under the 5-minute
 // schedule, so a tick never runs into the next.
@@ -345,6 +358,10 @@ const dimeTimeout = 45 * time.Second
 
 // retentionTimeout bounds the daily question-retention sweep (one UPDATE).
 const retentionTimeout = 90 * time.Second
+
+// qualityTimeout bounds the morning check's request: the data platform answers
+// once its ~45 SQL checks are done, a few seconds on a normal morning.
+const qualityTimeout = 2 * time.Minute
 
 // lateScratchTimeout bounds one late-scratch call: each change reads (and at act
 // may write) the board of every team at notify or act, a minute at worst each.
@@ -478,6 +495,10 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	claims := trigger("news-claims", "/v1/internal/pipelines/news-claims")
 	claims.Client = client.WithRequestTimeout(newsTimeout)
 	claims.CheckStatus = true
+	// The morning check answers once its checks are done; what failed is the data
+	// platform's to alert on, so a run that checked is a success.
+	quality := trigger("data-quality", "/v1/internal/quality/run?triggered_by=cron-runner")
+	quality.Client = client.WithRequestTimeout(qualityTimeout)
 	defs = append(defs,
 		scheduler.JobDef{
 			Name:      "news-claims",
@@ -493,6 +514,13 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 			Singleton: true,
 			Timeout:   2 * time.Minute,
 			Task:      trigger("analyst", "/v1/internal/pipelines/analyst?if_due=true"),
+		},
+		scheduler.JobDef{
+			Name:      "data-quality",
+			Schedule:  dayTurnET + "0 7 * * *", // 7:00 AM ET: last night is due
+			Singleton: true,
+			Timeout:   qualityTimeout + time.Minute,
+			Task:      quality,
 		},
 	)
 

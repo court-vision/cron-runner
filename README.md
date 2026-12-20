@@ -77,11 +77,12 @@ All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA ga
 | `late-scratch` | event `verdict.reaction` only | when the availability run records a late scratch | backend API `/v1/internal/jobs/events/late-scratch` | Each change is answered on every team whose Late scratches level is notify or act, in the order the verdicts changed, and the owner emailed. The backend answers each change once however often it is sent, and `500` when one must be sent again. Its request gets 9 minutes of the job's 10. Registered only when `BACKEND_INTERNAL_URL` is set. |
 | `dime-asks` | event `ask.due` only (due events) | when a waiting ask falls due | backend API `/v1/internal/jobs/asks/run` | No clock: each waiting ask holds its time as a due event (backend migration 0070), so it starts a second after its minute. The backend starts each ask named, once, as a check-in of its own: one Dime turn on the check-ins budget. One whose team has a check-in running waits until that check-in ends, which puts it back on the bus; one still waiting an hour past its time is missed. The turns run on in the backend, so the call answers at once. Registered only when `BACKEND_INTERNAL_URL` is set. Until step 4 every minute, about 1,440 calls a day that nearly always found nothing due; until step 3 through the data-platform. |
 | `question-retention` | `20 9 * * *` | daily 09:20 UTC | backend API `/v1/internal/jobs/ai/questions/redact` | Nulls the text and context of AI questions past 90 days; `500` when the sweep failed (the next day's tries again). Registered only when `BACKEND_INTERNAL_URL` is set (until step 3 each API worker ran the sweep in a loop of its own). |
+| `data-quality` | `CRON_TZ=America/New_York 0 7 * * *` | 7:00 AM ET (12:00 UTC in EST, 11:00 in EDT) | `/v1/internal/quality/run?triggered_by=cron-runner` | The morning check: the data-platform's quality suite (every table's structure, the last due night's tables against each other, and whether each pipeline ran when it was due), a few seconds of SQL. Its failures are the data-platform's to alert on: each critical check that failed pushes to the owners, and the warning checks that failed go in one email (only this run sends that list). The clock is the day turning: by 7 AM last night is due, so every morning has a night to check. Until 2026-12 a GitHub Actions schedule meant for 11:00 UTC that fired anywhere from 02:00 to 20:00 UTC. |
 
 Job-level settings that apply to all of the above:
 
 - **Singleton** — every job runs in `LimitModeReschedule`: if the previous run is still in flight, the new tick is skipped.
-- **Timeout** — every trigger job except `live-stats` cancels its request context after 5 minutes (`availability`, `dime-checkins`, `dime-asks`, `question-retention`, `engine-rerun`, `analyst` and `dime-events` after 2, `scheduled-pickups` after 3, `news` after 4, `late-scratch` after 10). The batch endpoints return immediately and do their work in the background, so this only bites if the data-platform is hung; `availability` and `news` answer when their pipeline finishes, and `scheduled-pickups` when the backend has made the pickups named and sent the emails. Some requests may run past `REQUEST_TIMEOUT`: `scheduled-pickups` 150 s, `dime-checkins` and `dime-asks` 45 s, `question-retention` 90 s, `late-scratch` 9 minutes, and `news` its whole 4 minutes, so a slow tick isn't cancelled and retried while the first still runs, and a tick whose pipeline answered 200 with status `error` is reported as failed.
+- **Timeout** — every trigger job except `live-stats` cancels its request context after 5 minutes (`data-quality` after 3, `availability`, `dime-checkins`, `dime-asks`, `question-retention`, `engine-rerun`, `analyst` and `dime-events` after 2, `scheduled-pickups` after 3, `news` after 4, `late-scratch` after 10). The batch endpoints return immediately and do their work in the background, so this only bites if the data-platform is hung; `availability` and `news` answer when their pipeline finishes, and `scheduled-pickups` when the backend has made the pickups named and sent the emails. Some requests may run past `REQUEST_TIMEOUT`: `scheduled-pickups` 150 s, `dime-checkins` and `dime-asks` 45 s, `question-retention` 90 s, `data-quality` 2 minutes, `late-scratch` 9 minutes, and `news` its whole 4 minutes, so a slow tick isn't cancelled and retried while the first still runs, and a tick whose pipeline answered 200 with status `error` is reported as failed.
 - **Reporting** — after every run, `TriggerTask` POSTs a `RunReport` (`job_name`, timings, HTTP status, attempts, error, response snippet) to `/v1/internal/cron/job-runs`. The `job_name` is the registry name, which is what the data-platform dashboard keys on.
 
 All of this lives in one file: [`internal/jobs/registry.go`](internal/jobs/registry.go). The table above is asserted by `internal/jobs/registry_test.go`, so a schedule edit has to be made in both places.
@@ -138,6 +139,8 @@ James's rule (2026-12-09, 2026-12-13): build as if every change arrives as a pus
 
 Not yet on events (2026-12-18): `daily-rankings` and `engine-rerun` keep their 3 AM ET clocks all year, and `daily-rankings` skips outside the regular season.
 
+`data-quality` (2026-12-20) is a day-turning clock with work every morning: it checks the night that just became due, whatever happened in it. Something that should have happened and didn't writes nothing, so no event could start this check; the morning clock is how its absence is noticed.
+
 ## Running locally
 
 **Prerequisites:** Go 1.22+ and a `PIPELINE_API_TOKEN` for the data-platform you are pointing at (use a dev deployment, never production, unless you mean to trigger real pipelines).
@@ -161,6 +164,7 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 |---|---|---|---|
 | `BACKEND_URL` | yes | `https://data.courtvision.dev` | Origin of the **data-platform** (not the backend API). Every job POSTs to `$BACKEND_URL/v1/internal/pipelines/*` and reports to `$BACKEND_URL/v1/internal/cron/job-runs`. |
 | `PIPELINE_API_TOKEN` | yes | — | Bearer token sent on every request (`Authorization: Bearer <token>`). |
+| `HEARTBEAT_URL` | no | — | An outside uptime monitor's heartbeat URL (Better Stack, Healthchecks): a `GET` after a job's success report reaches the data-platform, at most once a minute. Unset: off. See **Alerting**. |
 | `DATABASE_URL` | no | — | Postgres, for the events listener (`LISTEN cv_events`, `ops.events`). On Railway a reference to the Postgres service's private URL. Unset: no events, clocks only. |
 | `FEATURES_SERVER_ENDPOINT` | no | — | Origin of the **features** service (the pricing engine), for `engine-rerun`. The backend's variable of the same name. Unset: that job is not registered. |
 | `FEATURES_TOKEN` | no | — | Bearer token for the features service; the backend's variable of the same name. |
@@ -262,10 +266,11 @@ The run report itself (`POST /v1/internal/cron/job-runs`) is sent asynchronously
 
 ## Alerting
 
-The cron-runner does not alert on its own and carries no Sentry SDK. Two layers cover it:
+The cron-runner does not alert on its own and carries no Sentry SDK. Three layers cover it:
 
-- **Job failures** are alerted by the data-platform, not here. Every run's `RunReport` lands in `nba.cron_job_runs`, and the data-platform's alert notifier fires on a *streak* of consecutive failures per job (thresholds are per job — e.g. nine `live-stats` failures in a row, 45 s at its 5 s tick) and again on recovery. A single failed tick is noise by design, since the next tick retries; that is why the threshold is a streak and why the reporter retries a failed report once.
-- **A crashed or restart-looping process** is caught by Railway: the project webhook (deploy crashed / failed) posts to the ops Discord channel, and the service's healthcheck path is `/health`. If the process is up, the scheduler is running.
+- **Job failures** are alerted by the data-platform, not here. Every run's `RunReport` lands in `nba.cron_job_runs`, and the data-platform's alert notifier fires on a *streak* of consecutive failures per job (thresholds are per job — e.g. nine `live-stats` failures in a row, 45 s at its 5 s tick) and again on recovery. A single failed tick is noise by design, since the next tick retries; that is why the threshold is a streak and why the reporter retries a failed report once. The alerts reach the owners by push (data-platform `OPS_ALERT_USER_IDS`).
+- **A crashed or restart-looping process** is caught by Railway: the project webhook (deploy failed, crashed, out of memory) posts to the data-platform's `/v1/webhooks/railway`, which alerts the owners, and the service's healthcheck path is `/health`.
+- **A hung process, stopped clocks, or a data-platform that can't take the reports** report nothing, so an outside monitor listens for their absence: with `HEARTBEAT_URL` set (a Better Stack or Healthchecks heartbeat), a success report that reached the data-platform pings it, at most once a minute. Something succeeds every two minutes all day (`availability`), so a monitor set to expect a ping every 5 minutes hears within minutes when they stop.
 
 For a manual look, `GET /health` says which commit is running and `GET /status` shows every job's last result, last error and next fire time. Every trigger logs a `correlation_id` that the data-platform echoes on its `http_request` line (see Logging), so a failed run can be followed into the request it made.
 
@@ -299,9 +304,9 @@ Nothing else changes: `main.go` registers whatever the registry returns, and `/s
 
 One service, built from `Dockerfile`, always on (this is **not** a Railway cron-schedule service — the process schedules itself).
 
-- Variables: `BACKEND_URL` (the data-platform's public origin), `PIPELINE_API_TOKEN` (must match the data-platform's), `DATABASE_URL` (`${{Postgres.DATABASE_URL}}`, the private URL, for events), `FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN` (references to the backend's variables of those names), `BACKEND_INTERNAL_URL` (a reference to the data-platform's), optionally `LOG_LEVEL`.
+- Variables: `BACKEND_URL` (the data-platform's public origin), `PIPELINE_API_TOKEN` (must match the data-platform's), `DATABASE_URL` (`${{Postgres.DATABASE_URL}}`, the private URL, for events), `FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN` (references to the backend's variables of those names), `BACKEND_INTERNAL_URL` (a reference to the data-platform's), optionally `HEARTBEAT_URL` and `LOG_LEVEL`.
 - Health check: `GET /health` on Railway's `PORT` (the service falls back to it when `HTTP_PORT` is unset). Always `200` while the process runs, so a failing check means the process is down, not degraded.
-- Alerts: none from this service — see **Alerting**. Configure the project webhook for crashed/failed deploys.
+- Alerts: none from this service — see **Alerting**. The project webhook for failed, crashed and out-of-memory deploys points at the data-platform's `/v1/webhooks/railway`.
 - Restart policy: always. On `SIGTERM` the scheduler stops accepting ticks, in-flight runs get `DRAIN_TIMEOUT` to finish, then the HTTP server closes.
 - A redeploy mid-window is safe: any tick lost during the restart is covered by the next one, and the endpoints dedup on their side. Events written during the restart are sent when the listener reconnects.
 

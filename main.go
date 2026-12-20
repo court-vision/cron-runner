@@ -35,6 +35,13 @@ func main() {
 
 	client := pipeline.NewClient(cfg, log)
 	rep := reporter.New(cfg.BackendURL, cfg.PipelineAuth, log)
+	// The heartbeat: an outside monitor hears from cron-runner after job
+	// successes, and tells the owner when it stops hearing.
+	if cfg.HeartbeatURL != "" {
+		rep.SetHeartbeat(cfg.HeartbeatURL)
+	} else {
+		log.Info().Str("event", "heartbeat_off").Msg("HEARTBEAT_URL is not set: no outside monitor hears from cron-runner")
+	}
 
 	sched := scheduler.New(log)
 	// The features service (the pricing engine): its rerun job runs only when

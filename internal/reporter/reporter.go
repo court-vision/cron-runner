@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -17,6 +18,12 @@ const (
 	reportRetryDelay   = 2 * time.Second
 	reportMaxAttempts  = 2 // one retry: failure reports feed the data-platform's alert streaks
 	responseSnippetMax = 300
+
+	// heartbeatEvery is the most often the heartbeat is pinged: jobs succeed
+	// every few seconds on a game night, and the monitor only needs to know
+	// within minutes that they stopped.
+	heartbeatEvery   = time.Minute
+	heartbeatTimeout = 5 * time.Second
 )
 
 // RunReport is the payload sent to data-platform after a cron job executes.
@@ -40,6 +47,13 @@ type Reporter struct {
 	client     *http.Client
 	retryDelay time.Duration
 	log        zerolog.Logger
+
+	// The heartbeat (SetHeartbeat): an outside monitor's URL, pinged after a
+	// success report reaches the data-platform, at most once a heartbeatEvery.
+	heartbeatURL   string
+	heartbeatEvery time.Duration
+	beatMu         sync.Mutex
+	lastBeat       time.Time
 }
 
 // New creates a Reporter that POSTs to baseURL/v1/internal/cron/job-runs.
@@ -50,6 +64,19 @@ func New(baseURL, token string, log zerolog.Logger) *Reporter {
 		client:     &http.Client{Timeout: reportTimeout},
 		retryDelay: reportRetryDelay,
 		log:        log.With().Str("component", "reporter").Logger(),
+	}
+}
+
+// SetHeartbeat turns on the heartbeat: after a job's success report reaches the
+// data-platform, url gets a GET, at most once a minute. An outside uptime
+// monitor (Better Stack, Healthchecks) that hears nothing for a few minutes
+// tells the owner: cron-runner is down or hung, its clocks stopped, or the
+// data-platform can't take its reports. That is the one failure nothing inside
+// Railway can report, since the alerts come from these runs. Empty: off.
+func (r *Reporter) SetHeartbeat(url string) {
+	r.heartbeatURL = url
+	if r.heartbeatEvery == 0 {
+		r.heartbeatEvery = heartbeatEvery
 	}
 }
 
@@ -102,6 +129,8 @@ func (r *Reporter) send(report RunReport) {
 					Int("status", status).
 					Str("job", report.JobName).
 					Msg("reporter_non_success_status")
+			} else if report.Result == "success" {
+				r.beat()
 			}
 			return
 		}
@@ -139,4 +168,38 @@ func (r *Reporter) post(body []byte) (int, error) {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body) // drain so the connection is reusable
 	return resp.StatusCode, nil
+}
+
+// beat pings the heartbeat URL unless it was pinged within heartbeatEvery. A
+// failed ping is logged and forgotten: the monitor's silence is the alert.
+func (r *Reporter) beat() {
+	if r.heartbeatURL == "" {
+		return
+	}
+	r.beatMu.Lock()
+	now := time.Now()
+	if !r.lastBeat.IsZero() && now.Sub(r.lastBeat) < r.heartbeatEvery {
+		r.beatMu.Unlock()
+		return
+	}
+	r.lastBeat = now
+	r.beatMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), heartbeatTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.heartbeatURL, nil)
+	if err != nil {
+		r.log.Warn().Err(err).Msg("heartbeat_request_invalid")
+		return
+	}
+	resp, err := r.client.Do(req)
+	if err != nil {
+		r.log.Warn().Err(err).Msg("heartbeat_failed")
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode >= 300 {
+		r.log.Warn().Int("status", resp.StatusCode).Msg("heartbeat_non_success_status")
+	}
 }

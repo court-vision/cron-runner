@@ -40,6 +40,11 @@ type Config struct {
 	LiveWireURL   string
 	LiveWireToken string
 
+	// HeartbeatURL is an outside uptime monitor's heartbeat (Better Stack,
+	// Healthchecks): pinged after job successes, at most once a minute, so the
+	// monitor tells the owner when cron-runner stops. Optional: unset, off.
+	HeartbeatURL string
+
 	// Retry settings (used by pipeline client for all requests)
 	MaxRetries     int
 	InitialBackoff time.Duration
@@ -77,6 +82,7 @@ func Load() (*Config, error) {
 		APIURL:              os.Getenv("BACKEND_INTERNAL_URL"),
 		LiveWireURL:         os.Getenv("LIVE_WIRE_URL"),
 		LiveWireToken:       os.Getenv("LIVE_WIRE_TOKEN"),
+		HeartbeatURL:        os.Getenv("HEARTBEAT_URL"),
 		MaxRetries:          getEnvIntOrDefault("MAX_RETRIES", 3),
 		InitialBackoff:      getEnvDurationOrDefault("INITIAL_BACKOFF", 2*time.Second),
 		MaxBackoff:          getEnvDurationOrDefault("MAX_BACKOFF", 30*time.Second),

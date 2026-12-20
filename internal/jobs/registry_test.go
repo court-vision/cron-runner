@@ -61,6 +61,7 @@ var expected = []struct {
 	{"daily-rankings", "CRON_TZ=America/New_York 15 3 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
 	{"news-claims", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/news-claims"},
 	{"analyst", "30 10,15 * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/analyst?if_due=true"},
+	{"data-quality", "CRON_TZ=America/New_York 0 7 * * *", false, true, 3 * time.Minute, "/v1/internal/quality/run?triggered_by=cron-runner"},
 	{"scheduled-pickups", "", false, true, 3 * time.Minute, "/v1/internal/jobs/pickups/run"},
 	{"dime-checkins", "", false, true, 2 * time.Minute, "/v1/internal/jobs/checkins/run"},
 	{"dime-asks", "", false, true, 2 * time.Minute, "/v1/internal/jobs/asks/run"},
@@ -81,6 +82,7 @@ var requestTimeouts = map[string]time.Duration{
 	"dime-asks":          45 * time.Second,
 	"question-retention": 90 * time.Second,
 	"late-scratch":       9 * time.Minute,
+	"data-quality":       2 * time.Minute,
 }
 
 // checked are the jobs whose 2xx answer still fails when its body says status "error".
@@ -228,6 +230,10 @@ func TestScheduleNextFire(t *testing.T) {
 		{"analyst", utc(2026, time.December, 10, 10, 0, 0), utc(2026, time.December, 10, 10, 30, 0)},
 		{"analyst", utc(2026, time.December, 10, 10, 30, 0), utc(2026, time.December, 10, 15, 30, 0)},
 		{"analyst", utc(2026, time.December, 10, 15, 30, 0), utc(2026, time.December, 11, 10, 30, 0)},
+		// data-quality: 7:00 AM ET whatever the offset (12:00 UTC in EST, 11:00 UTC in EDT).
+		{"data-quality", utc(2026, time.December, 20, 5, 0, 0), utc(2026, time.December, 20, 12, 0, 0)},
+		{"data-quality", utc(2026, time.December, 20, 12, 0, 0), utc(2026, time.December, 21, 12, 0, 0)},
+		{"data-quality", utc(2027, time.March, 14, 6, 0, 0), utc(2027, time.March, 14, 11, 0, 0)}, // spring forward
 		// question-retention: once a day at 09:20 UTC.
 		{"question-retention", utc(2026, time.December, 11, 9, 0, 0), utc(2026, time.December, 11, 9, 20, 0)},
 		{"question-retention", utc(2026, time.December, 11, 9, 20, 0), utc(2026, time.December, 12, 9, 20, 0)},

@@ -123,3 +123,60 @@ func TestSendRetriesOnTransportError(t *testing.T) {
 		t.Errorf("sent %d requests, want 2 (one retry after the transport error)", calls)
 	}
 }
+
+// TestHeartbeat: a success report that reached the data-platform pings the
+// heartbeat, at most once a heartbeatEvery; a failure report, a report the
+// data-platform refused and an unset URL never ping.
+func TestHeartbeat(t *testing.T) {
+	var beats atomic.Int32
+	monitor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			t.Errorf("heartbeat method = %s, want GET", req.Method)
+		}
+		beats.Add(1)
+	}))
+	t.Cleanup(monitor.Close)
+
+	status := http.StatusCreated
+	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(status) })
+	success := sampleReport()
+	success.Result = "success"
+
+	r.send(success) // heartbeat off: nothing
+	if got := beats.Load(); got != 0 {
+		t.Fatalf("beats with no URL = %d, want 0", got)
+	}
+
+	r.SetHeartbeat(monitor.URL)
+	r.send(sampleReport()) // a failure report
+	if got := beats.Load(); got != 0 {
+		t.Fatalf("beats after a failure report = %d, want 0", got)
+	}
+
+	r.send(success)
+	r.send(success) // inside the minute
+	if got := beats.Load(); got != 1 {
+		t.Fatalf("beats after two successes in a minute = %d, want 1", got)
+	}
+
+	r.heartbeatEvery = 0 // the minute has passed
+	status = http.StatusUnprocessableEntity
+	r.send(success) // the data-platform refused the report
+	if got := beats.Load(); got != 1 {
+		t.Fatalf("beats after a refused report = %d, want 1", got)
+	}
+	status = http.StatusCreated
+	r.send(success)
+	if got := beats.Load(); got != 2 {
+		t.Fatalf("beats once the minute passed = %d, want 2", got)
+	}
+}
+
+// TestHeartbeatFailureIsQuiet: a monitor that is down never blocks or fails a report.
+func TestHeartbeatFailureIsQuiet(t *testing.T) {
+	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusCreated) })
+	r.SetHeartbeat("http://127.0.0.1:1/heartbeat")
+	success := sampleReport()
+	success.Result = "success"
+	r.send(success) // returns; the failed ping is only logged
+}
