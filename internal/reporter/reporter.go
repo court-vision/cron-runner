@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -107,27 +108,47 @@ func (r *Reporter) SetHeartbeat(raw string) error {
 	return nil
 }
 
+var (
+	errInsecureRedirect = errors.New("redirect away from https refused")
+	errTooManyRedirects = errors.New("stopped after 10 redirects")
+)
+
 // refuseInsecureRedirect keeps the heartbeat URL's capability on https: a
 // redirect to any other scheme is refused (and only 10 are followed, as Go's
 // default does).
 func refuseInsecureRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != "https" {
-		return errors.New("redirect away from https refused")
+		return errInsecureRedirect
 	}
 	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
+		return errTooManyRedirects
 	}
 	return nil
 }
 
-// heartbeatError is err without the URL it carries: Go's client errors quote
-// the whole address, path and query included.
+// heartbeatError says what went wrong without any text that could quote the
+// URL: Go's client errors carry the whole address, and some inner ones the
+// monitor's own Location header. Only our redirect refusals, timeouts and the
+// network layer's errors (which name a host at most) are spelled out; anything
+// else is its type.
 func heartbeatError(err error) string {
 	var ue *url.Error
-	if errors.As(err, &ue) {
-		return ue.Op + ": " + ue.Err.Error()
+	switch {
+	case errors.Is(err, errInsecureRedirect):
+		return errInsecureRedirect.Error()
+	case errors.Is(err, errTooManyRedirects):
+		return errTooManyRedirects.Error()
+	case errors.As(err, &ue) && ue.Timeout():
+		return "timeout"
 	}
-	return err.Error()
+	var op *net.OpError
+	if errors.As(err, &op) && op.Err != nil {
+		return op.Op + ": " + op.Err.Error()
+	}
+	if errors.As(err, &ue) {
+		return fmt.Sprintf("%s: %T", ue.Op, ue.Err)
+	}
+	return fmt.Sprintf("%T", err)
 }
 
 // Report sends a job run report asynchronously. It never blocks the caller.

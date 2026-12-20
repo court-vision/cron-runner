@@ -250,3 +250,31 @@ func TestHeartbeatFailureIsQuiet(t *testing.T) {
 		t.Fatalf("log = %q: want heartbeat_failed naming the host only", out)
 	}
 }
+
+// TestHeartbeatNeverLogsAMalformedRedirect: Go quotes a Location header it
+// can't parse in its error, and a monitor's redirect may repeat the URL's
+// secret part; the log line must not carry it.
+func TestHeartbeatNeverLogsAMalformedRedirect(t *testing.T) {
+	monitor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Location", "https://uptime.example/ping/secret%zz?token=secret")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(monitor.Close)
+
+	var logs bytes.Buffer
+	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusCreated) })
+	r.log = zerolog.New(&logs)
+	r.client = monitor.Client()
+	if err := r.SetHeartbeat(monitor.URL + "/ping/secret"); err != nil {
+		t.Fatal(err)
+	}
+	success := sampleReport()
+	success.Result = "success"
+	success.FromClock = true
+	r.send(success)
+
+	out := logs.String()
+	if !strings.Contains(out, "heartbeat_failed") || strings.Contains(out, "secret") {
+		t.Fatalf("log = %q: want heartbeat_failed without the redirect's text", out)
+	}
+}
