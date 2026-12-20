@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -37,6 +39,10 @@ type RunReport struct {
 	Attempts        int       `json:"attempts"`
 	ErrorMessage    *string   `json:"error_message,omitempty"`
 	ResponseSnippet *string   `json:"response_snippet,omitempty"`
+
+	// FromClock: the run was a clock tick (or a run by hand), not events. Only
+	// these ping the heartbeat. Not sent.
+	FromClock bool `json:"-"`
 }
 
 // Reporter sends job execution reports to the data-platform after each trigger.
@@ -49,8 +55,12 @@ type Reporter struct {
 	log        zerolog.Logger
 
 	// The heartbeat (SetHeartbeat): an outside monitor's URL, pinged after a
-	// success report reaches the data-platform, at most once a heartbeatEvery.
+	// clock run's success report reaches the data-platform, at most once a
+	// heartbeatEvery. The URL is the monitor's credential, so only its host is
+	// ever logged.
 	heartbeatURL   string
+	heartbeatHost  string
+	beatClient     *http.Client
 	heartbeatEvery time.Duration
 	beatMu         sync.Mutex
 	lastBeat       time.Time
@@ -67,23 +77,65 @@ func New(baseURL, token string, log zerolog.Logger) *Reporter {
 	}
 }
 
-// SetHeartbeat turns on the heartbeat: after a job's success report reaches the
-// data-platform, url gets a GET, at most once a minute. An outside uptime
-// monitor (Better Stack, Healthchecks) that hears nothing for a few minutes
-// tells the owner: cron-runner is down or hung, its clocks stopped, or the
-// data-platform can't take its reports. That is the one failure nothing inside
-// Railway can report, since the alerts come from these runs. Empty: off.
-func (r *Reporter) SetHeartbeat(url string) {
-	r.heartbeatURL = url
+// SetHeartbeat turns on the heartbeat: after a clock run's success report
+// reaches the data-platform, raw gets a GET, at most once a minute. An outside
+// uptime monitor (Better Stack, Healthchecks) that hears nothing for a few
+// minutes tells the owner: cron-runner is down or hung, its clocks stopped, or
+// the data-platform can't take its reports. That is the one failure nothing
+// inside Railway can report, since the alerts come from these runs. Event runs
+// don't ping, so the listener alone can't keep the monitor quiet while the
+// clocks have stopped.
+//
+// The URL is the monitor's credential (anyone holding it can ping), so it must
+// be https, a redirect away from https is refused, and logs name its host only.
+// Anything else is an error and the heartbeat stays off.
+func (r *Reporter) SetHeartbeat(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("heartbeat URL must be an https:// address")
+	}
+	r.heartbeatURL = raw
+	r.heartbeatHost = u.Host
+	r.beatClient = &http.Client{
+		Transport:     r.client.Transport, // nil: the default transport
+		Timeout:       heartbeatTimeout,
+		CheckRedirect: refuseInsecureRedirect,
+	}
 	if r.heartbeatEvery == 0 {
 		r.heartbeatEvery = heartbeatEvery
 	}
+	return nil
+}
+
+// refuseInsecureRedirect keeps the heartbeat URL's capability on https: a
+// redirect to any other scheme is refused (and only 10 are followed, as Go's
+// default does).
+func refuseInsecureRedirect(req *http.Request, via []*http.Request) error {
+	if req.URL.Scheme != "https" {
+		return errors.New("redirect away from https refused")
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
+}
+
+// heartbeatError is err without the URL it carries: Go's client errors quote
+// the whole address, path and query included.
+func heartbeatError(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Op + ": " + ue.Err.Error()
+	}
+	return err.Error()
 }
 
 // Report sends a job run report asynchronously. It never blocks the caller.
+// fromClock says the run was a clock tick (or a run by hand) rather than
+// events: only those ping the heartbeat.
 func (r *Reporter) Report(jobName string, triggeredAt time.Time, completedAt time.Time,
 	durationMs int64, result string, httpStatus *int, attempts int,
-	errMsg *string, responseBody string,
+	errMsg *string, responseBody string, fromClock bool,
 ) {
 	var snippet *string
 	if responseBody != "" {
@@ -104,6 +156,7 @@ func (r *Reporter) Report(jobName string, triggeredAt time.Time, completedAt tim
 		Attempts:        attempts,
 		ErrorMessage:    errMsg,
 		ResponseSnippet: snippet,
+		FromClock:       fromClock,
 	}
 
 	go r.send(report)
@@ -129,7 +182,7 @@ func (r *Reporter) send(report RunReport) {
 					Int("status", status).
 					Str("job", report.JobName).
 					Msg("reporter_non_success_status")
-			} else if report.Result == "success" {
+			} else if report.Result == "success" && report.FromClock {
 				r.beat()
 			}
 			return
@@ -189,17 +242,17 @@ func (r *Reporter) beat() {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.heartbeatURL, nil)
 	if err != nil {
-		r.log.Warn().Err(err).Msg("heartbeat_request_invalid")
+		r.log.Warn().Str("host", r.heartbeatHost).Msg("heartbeat_request_invalid")
 		return
 	}
-	resp, err := r.client.Do(req)
+	resp, err := r.beatClient.Do(req)
 	if err != nil {
-		r.log.Warn().Err(err).Msg("heartbeat_failed")
+		r.log.Warn().Str("host", r.heartbeatHost).Str("error", heartbeatError(err)).Msg("heartbeat_failed")
 		return
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 300 {
-		r.log.Warn().Int("status", resp.StatusCode).Msg("heartbeat_non_success_status")
+		r.log.Warn().Str("host", r.heartbeatHost).Int("status", resp.StatusCode).Msg("heartbeat_non_success_status")
 	}
 }

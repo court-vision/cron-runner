@@ -1,11 +1,13 @@
 package reporter
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -129,7 +131,7 @@ func TestSendRetriesOnTransportError(t *testing.T) {
 // data-platform refused and an unset URL never ping.
 func TestHeartbeat(t *testing.T) {
 	var beats atomic.Int32
-	monitor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	monitor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodGet {
 			t.Errorf("heartbeat method = %s, want GET", req.Method)
 		}
@@ -139,18 +141,29 @@ func TestHeartbeat(t *testing.T) {
 
 	status := http.StatusCreated
 	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(status) })
+	r.client = monitor.Client() // trusts the monitor's certificate; plain http to the data-platform still works
 	success := sampleReport()
 	success.Result = "success"
+	success.FromClock = true
 
 	r.send(success) // heartbeat off: nothing
 	if got := beats.Load(); got != 0 {
 		t.Fatalf("beats with no URL = %d, want 0", got)
 	}
 
-	r.SetHeartbeat(monitor.URL)
+	if err := r.SetHeartbeat(monitor.URL + "/ping/secret"); err != nil {
+		t.Fatalf("SetHeartbeat(https) = %v", err)
+	}
 	r.send(sampleReport()) // a failure report
 	if got := beats.Load(); got != 0 {
 		t.Fatalf("beats after a failure report = %d, want 0", got)
+	}
+
+	fromEvents := success
+	fromEvents.FromClock = false
+	r.send(fromEvents) // an event run: the listener alone must not keep the monitor quiet
+	if got := beats.Load(); got != 0 {
+		t.Fatalf("beats after an event run = %d, want 0", got)
 	}
 
 	r.send(success)
@@ -172,11 +185,68 @@ func TestHeartbeat(t *testing.T) {
 	}
 }
 
-// TestHeartbeatFailureIsQuiet: a monitor that is down never blocks or fails a report.
-func TestHeartbeatFailureIsQuiet(t *testing.T) {
+// TestHeartbeatNeedsHTTPS: the URL is the monitor's credential, so anything but
+// https leaves the heartbeat off.
+func TestHeartbeatNeedsHTTPS(t *testing.T) {
+	for _, raw := range []string{"http://uptime.example/ping/secret", "uptime.example/ping", "https://", "::"} {
+		r := New("http://dp.invalid", "t", zerolog.New(io.Discard))
+		if err := r.SetHeartbeat(raw); err == nil {
+			t.Errorf("SetHeartbeat(%q) = nil, want an error", raw)
+		}
+		if r.heartbeatURL != "" {
+			t.Errorf("SetHeartbeat(%q) turned the heartbeat on", raw)
+		}
+	}
+}
+
+// TestHeartbeatRefusesARedirectToHTTP and never logs the URL: a redirect off
+// https is not followed, and the failure names the monitor's host only.
+func TestHeartbeatRefusesARedirectToHTTP(t *testing.T) {
+	var plain atomic.Int32
+	insecure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { plain.Add(1) }))
+	t.Cleanup(insecure.Close)
+	monitor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, insecure.URL+"/ping/secret", http.StatusFound)
+	}))
+	t.Cleanup(monitor.Close)
+
+	var logs bytes.Buffer
 	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusCreated) })
-	r.SetHeartbeat("http://127.0.0.1:1/heartbeat")
+	r.log = zerolog.New(&logs)
+	r.client = monitor.Client()
+	if err := r.SetHeartbeat(monitor.URL + "/ping/secret"); err != nil {
+		t.Fatal(err)
+	}
 	success := sampleReport()
 	success.Result = "success"
+	success.FromClock = true
+	r.send(success)
+
+	if got := plain.Load(); got != 0 {
+		t.Fatalf("plain-http pings = %d, want 0", got)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "heartbeat_failed") || strings.Contains(out, "secret") {
+		t.Fatalf("log = %q: want heartbeat_failed without the URL's path", out)
+	}
+}
+
+// TestHeartbeatFailureIsQuiet: a monitor that is down never blocks or fails a
+// report, and its log line carries no part of the URL but the host.
+func TestHeartbeatFailureIsQuiet(t *testing.T) {
+	var logs bytes.Buffer
+	r := newTestReporter(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusCreated) })
+	r.log = zerolog.New(&logs)
+	if err := r.SetHeartbeat("https://127.0.0.1:1/ping/secret?token=secret"); err != nil {
+		t.Fatal(err)
+	}
+	success := sampleReport()
+	success.Result = "success"
+	success.FromClock = true
 	r.send(success) // returns; the failed ping is only logged
+
+	out := logs.String()
+	if !strings.Contains(out, "heartbeat_failed") || !strings.Contains(out, "127.0.0.1:1") || strings.Contains(out, "secret") {
+		t.Fatalf("log = %q: want heartbeat_failed naming the host only", out)
+	}
 }

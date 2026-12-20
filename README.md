@@ -139,7 +139,7 @@ James's rule (2026-12-09, 2026-12-13): build as if every change arrives as a pus
 
 Not yet on events (2026-12-18): `daily-rankings` and `engine-rerun` keep their 3 AM ET clocks all year, and `daily-rankings` skips outside the regular season.
 
-`data-quality` (2026-12-20) is a day-turning clock with work every morning: it checks the night that just became due, whatever happened in it. Something that should have happened and didn't writes nothing, so no event could start this check; the morning clock is how its absence is noticed.
+`data-quality` (2026-12-20) is a day-turning clock with work every morning: it checks the night that just became due, whatever happened in it. Something that should have happened and didn't writes nothing, so no event could start this check; the morning clock is how its absence is noticed. A restart across 7:00 skips that morning's check (a missed tick is not run late); the next morning's run reads the tables as they are then, so anything still wrong is found a day later, and the data-platform's Quality page shows when the suite last ran.
 
 ## Running locally
 
@@ -164,7 +164,7 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 |---|---|---|---|
 | `BACKEND_URL` | yes | `https://data.courtvision.dev` | Origin of the **data-platform** (not the backend API). Every job POSTs to `$BACKEND_URL/v1/internal/pipelines/*` and reports to `$BACKEND_URL/v1/internal/cron/job-runs`. |
 | `PIPELINE_API_TOKEN` | yes | — | Bearer token sent on every request (`Authorization: Bearer <token>`). |
-| `HEARTBEAT_URL` | no | — | An outside uptime monitor's heartbeat URL (Better Stack, Healthchecks): a `GET` after a job's success report reaches the data-platform, at most once a minute. Unset: off. See **Alerting**. |
+| `HEARTBEAT_URL` | no | — | An outside uptime monitor's heartbeat URL (Better Stack, Healthchecks): a `GET` after a clock run's success report reaches the data-platform, at most once a minute. Must be `https://` (the URL is the monitor's credential; anything else is logged as an error and the heartbeat stays off), a redirect off https is refused, and logs name only its host. Unset: off. See **Alerting**. |
 | `DATABASE_URL` | no | — | Postgres, for the events listener (`LISTEN cv_events`, `ops.events`). On Railway a reference to the Postgres service's private URL. Unset: no events, clocks only. |
 | `FEATURES_SERVER_ENDPOINT` | no | — | Origin of the **features** service (the pricing engine), for `engine-rerun`. The backend's variable of the same name. Unset: that job is not registered. |
 | `FEATURES_TOKEN` | no | — | Bearer token for the features service; the backend's variable of the same name. |
@@ -270,7 +270,7 @@ The cron-runner does not alert on its own and carries no Sentry SDK. Three layer
 
 - **Job failures** are alerted by the data-platform, not here. Every run's `RunReport` lands in `nba.cron_job_runs`, and the data-platform's alert notifier fires on a *streak* of consecutive failures per job (thresholds are per job — e.g. nine `live-stats` failures in a row, 45 s at its 5 s tick) and again on recovery. A single failed tick is noise by design, since the next tick retries; that is why the threshold is a streak and why the reporter retries a failed report once. The alerts reach the owners by push (data-platform `OPS_ALERT_USER_IDS`).
 - **A crashed or restart-looping process** is caught by Railway: the project webhook (deploy failed, crashed, out of memory) posts to the data-platform's `/v1/webhooks/railway`, which alerts the owners, and the service's healthcheck path is `/health`.
-- **A hung process, stopped clocks, or a data-platform that can't take the reports** report nothing, so an outside monitor listens for their absence: with `HEARTBEAT_URL` set (a Better Stack or Healthchecks heartbeat), a success report that reached the data-platform pings it, at most once a minute. Something succeeds every two minutes all day (`availability`), so a monitor set to expect a ping every 5 minutes hears within minutes when they stop.
+- **A hung process, stopped clocks, or a data-platform that can't take the reports** report nothing, so an outside monitor listens for their absence: with `HEARTBEAT_URL` set (a Better Stack or Healthchecks heartbeat), a clock run's success report that reached the data-platform pings it, at most once a minute. Event runs don't ping, so the listener alone can't keep the monitor quiet while the clocks have stopped. Something succeeds every two minutes all day (`availability`), so a monitor set to expect a ping every 5 minutes hears within minutes when they stop.
 
 For a manual look, `GET /health` says which commit is running and `GET /status` shows every job's last result, last error and next fire time. Every trigger logs a `correlation_id` that the data-platform echoes on its `http_request` line (see Logging), so a failed run can be followed into the request it made.
 

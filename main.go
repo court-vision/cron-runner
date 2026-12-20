@@ -38,7 +38,10 @@ func main() {
 	// The heartbeat: an outside monitor hears from cron-runner after job
 	// successes, and tells the owner when it stops hearing.
 	if cfg.HeartbeatURL != "" {
-		rep.SetHeartbeat(cfg.HeartbeatURL)
+		if err := rep.SetHeartbeat(cfg.HeartbeatURL); err != nil {
+			// The monitor then hears nothing and says so: a bad URL can't pass quietly.
+			log.Error().Str("event", "heartbeat_off").Err(err).Msg("HEARTBEAT_URL refused: the heartbeat is off")
+		}
 	} else {
 		log.Info().Str("event", "heartbeat_off").Msg("HEARTBEAT_URL is not set: no outside monitor hears from cron-runner")
 	}
