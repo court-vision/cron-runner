@@ -43,10 +43,15 @@ cron-runner/
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
 │   ├── wire/                  # The live wire: sheet diffs, the stream hub and server, and cron-runner's forwarder
+│   ├── flows/                 # The durable flows Restate runs (the Pickup object), their backend steps, registration
 │   └── logger/logger.go       # zerolog setup (JSON or console)
 ├── cmd/live-wire/main.go      # The live wire's own binary (a second Railway service, Dockerfile.wire)
+├── cmd/flows/main.go          # The flows service's binary (a third Railway service, Dockerfile.flows)
 ├── Dockerfile
 ├── Dockerfile.wire
+├── Dockerfile.flows
+├── Dockerfile.restate         # Restate's server: the pinned image and its settings (a fourth Railway service)
+├── restate-entrypoint.sh      # Restate's startup: its request identity key (cmd/restate-keygen), then the server
 ├── .env.example               # Local defaults; copy to .env
 ├── go.mod
 └── go.sum
@@ -345,6 +350,102 @@ plus `retry: 2000` when it opens, a `: ping` comment every 20 s, and an end afte
 The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival). cron-runner logs `live_wire_forward_failed` when a sheet does not get through.
 
 Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.wire`, `LIVE_WIRE_TOKEN` set, a public domain; on cron-runner's service, `LIVE_WIRE_URL` (the wire's private URL, `http://<service>.railway.internal:<port>`) and `LIVE_WIRE_TOKEN` (a reference to the wire's). Run it locally with `LIVE_WIRE_TOKEN=dev go run ./cmd/live-wire`.
+
+## Durable flows on Restate
+
+Restate runs the work that touches several services as durable flows: each step's result is
+saved before the next line runs, and a flow that has to wait (until a pickup's time, say) holds a
+timer in Restate instead of a row on the event bus. The plan is Backboard row `restate-flows`;
+this is its step 1, the pilot: scheduled pickups on James's Finest Team (21) and Minomjep (24).
+
+```
+the desk ── POST /teams/{id}/pickups ──► backend (checks it, takes an id from the table's sequence)
+                                            │  POST Pickup/{id}/schedule (idempotency-key), waits
+                                            ▼
+                                         restate (Dockerfile.restate) ── calls ──► flows (cmd/flows)
+                                                                                     │ step "write": POST backend /v1/internal/flows/pickups/{id}/write
+                                                                                     │ then a delayed "fire" to itself, for the first attempt
+                                         ... at that time ...                        │ step "attempt": POST .../attempt (the executor's own attempt)
+                                                                                     ▼ still pending: "fire" again at its retry time; ended: cleared
+```
+
+The Pickup object (`internal/flows/pickup.go`) has three handlers: `schedule` and `cancel`, the
+commands the backend sends through Restate's ingress, and `fire`, its private timer. One handler
+runs at a time per pickup, so a cancel waits for a running attempt. The steps are the backend's
+routes (`/v1/internal/flows/...`, pipeline token): every business outcome is a 200 answer, so
+Restate retries a step only when the call itself failed: three tries for a cancel and backoff up to six
+hours for the write. An attempt is one call: one that fails (the backend down, or refusing the call) is
+timed again for later, 30 seconds out and doubling to an hour, for as long as it keeps failing, so the
+object is free for a cancel the moment a call ends and a pickup on Restate never loses its timer; the first attempt the backend answers settles a row past its deadline. The
+object's state shows `missed` (failed attempts in a row) and `due_at` meanwhile, and each miss logs an
+error. The backend waits on a schedule only so long; if the answer
+doesn't come, it settles the pickup in the database itself (the row if the write got in, otherwise a
+cancelled row under its id that a late write finds and leaves untimed), so the desk and the object
+always agree. The rows the object times say `timed_by = 'restate'`
+(backend migration 0077): they record no due event, and cron-runner's pickup runs never claim them.
+
+The flows service holds nothing between calls and polls nothing. At startup it registers itself
+with Restate's admin API (once; retried for three minutes until Restate lists this build's
+handlers, since during a deploy the address can still reach the old container). If Restate never
+lists it, the process exits with an error and Railway starts it again.
+
+| Variable (flows) | Default | |
+|---|---|---|
+| `BACKEND_INTERNAL_URL` | required | The backend's private URL (`http://${{api.RAILWAY_PRIVATE_DOMAIN}}:${{api.PORT}}`). |
+| `PIPELINE_API_TOKEN` | required | The bearer the step routes take (a reference to the api's). |
+| `RESTATE_ADMIN_URL` | — | Restate's admin API (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:9070`). Unset: no registration. |
+| `FLOWS_SELF_URL` | `http://$RAILWAY_PRIVATE_DOMAIN:$PORT` | This service, as Restate reaches it. |
+| `RESTATE_IDENTITY_KEYS` | required | Restate's request identity public key (`publickeyv1_...`; comma-separated while a key rotates): only requests Restate signed are served (anything else gets a 401 before a handler runs; `/health` stays open). `off` serves any caller, with a warning at startup: for a local run only. |
+| `PORT` | `9080` | |
+
+Restate signs what it sends with an ed25519 key that its image makes on the first boot, on its volume
+(`/restate-data/identity/request-identity.pem`, by `cmd/restate-keygen` from `restate-entrypoint.sh`), so the
+private key never leaves Restate's container. Restate logs the public half at startup (`Loaded request
+identity key`, `kid: publickeyv1_...`): that goes in flows' `RESTATE_IDENTITY_KEYS`. A new volume makes a new
+key, and flows refuses Restate until its kid is set. To rotate: delete the file, restart Restate, and set
+the new kid on flows beside the old one; then drop the old one.
+
+Who can do what on the private network. Restate has no authentication of its own on its ingress or
+its admin API (by design: its docs leave that to the network), and Railway's private network reaches
+every service in the project. So the checks are ours:
+
+- A command (`schedule`, `cancel`) runs only when the backend signed it: the `x-cv-command` header is
+  `v1=` and the HMAC-SHA256, under the pipeline token, of `Pickup/{id}/{handler}`, a newline and the
+  body as sent (`internal/flows/command.go`). Anything else is a terminal 401 before any step, so a
+  service without the token can't reach the step routes through flows. `fire` is private to Restate.
+- flows serves only what Restate signed (request identity, above), so a call that skips Restate can't
+  run a handler either.
+- The admin API (9070: registering deployments, the UI, the object state) has no credential. A peer
+  that reaches it can read pickups' state (ids, players, times) and re-register or remove the
+  deployment, which stops the pilot's pickups; it can't sign a command or call the backend's step
+  routes, so it can't move a roster. It has no public domain; keeping it that way, and the project's
+  services our own, is the boundary.
+
+An operator who cancels a running `fire` in Restate's UI stops that pickup's only timer: the object
+shows `stopped: true` and no `due_at`, and the row stays pending in the backend. To hand it back to the
+event bus, so the executor's runs take it at its time:
+`UPDATE usr.scheduled_pickups SET timed_by = 'events' WHERE id = <id> AND status = 'pending' AND timed_by = 'restate';`
+(migration 0077's trigger records its due event). A cancel from the desk still works on it.
+
+Deploys: an invocation can outlive a deploy (the write retries for up to six hours), and Restate retries it
+at the same address, so it replays its journal on the new build. A change to the order, names or inputs of
+a handler's steps is a new handler under a new name, with the old one kept until nothing in flight uses it.
+
+Railway: `restate` from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.restate`, a volume at
+`/restate-data`, `PORT=9070` (so Railway's health check reads the admin API's `/health`), no public
+domain (its UI is the admin port, 9070, reached over the private network). The node advertises
+127.0.0.1 (in the Dockerfile): on a first boot it provisions the cluster through its own address,
+and the private domain resolves only once a deployment is up. If the flows service starts while
+Restate is down, it exits after its three minutes of registering and Railway restarts it (a
+registration is kept on Restate's volume, so this is only a first-boot or lost-volume matter). `flows` with
+`RAILWAY_DOCKERFILE_PATH=Dockerfile.flows`, the variables above, health check `/health`, no public
+domain. The backend's `RESTATE_INGRESS_URL` (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:8080`)
+turns the pilot on; removing it turns it off for new pickups (pending ones go back to the events
+with the update in migration 0077's header).
+
+Locally: `go test ./internal/flows/` runs the unit tests; with `RESTATE_SERVER_BIN` set to a
+`restate-server` binary (the npm package `@restatedev/restate-server-linux-x64`, as CI fetches it)
+it also runs the object end to end against a fake backend.
 
 ## Logging
 
