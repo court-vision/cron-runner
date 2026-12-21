@@ -39,7 +39,9 @@ type CancelPickup struct {
 // StepAnswer is what a backend step route answers about one pickup. Business
 // outcomes are answers, not errors:
 //
-//   - write:   stored | duplicate (another pending pickup of that player)
+//   - write:   stored | duplicate (another pending pickup of that player) |
+//     refused (the drop is a player an active stream lane holds) | conflict
+//     (the id is another pickup's, or one the sequence never handed out)
 //   - cancel:  cancelled | not_pending | in_progress | not_found
 //   - attempt: attempted (this call ran the attempt) | waiting (not due, or
 //     another attempt holds it) | settled (it had already ended) | not_found
