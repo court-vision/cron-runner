@@ -43,10 +43,14 @@ cron-runner/
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
 │   ├── wire/                  # The live wire: sheet diffs, the stream hub and server, and cron-runner's forwarder
+│   ├── flows/                 # The durable flows Restate runs (the Pickup object), their backend steps, registration
 │   └── logger/logger.go       # zerolog setup (JSON or console)
 ├── cmd/live-wire/main.go      # The live wire's own binary (a second Railway service, Dockerfile.wire)
+├── cmd/flows/main.go          # The flows service's binary (a third Railway service, Dockerfile.flows)
 ├── Dockerfile
 ├── Dockerfile.wire
+├── Dockerfile.flows
+├── Dockerfile.restate         # Restate's server: the pinned image and its settings (a fourth Railway service)
 ├── .env.example               # Local defaults; copy to .env
 ├── go.mod
 └── go.sum
@@ -345,6 +349,56 @@ plus `retry: 2000` when it opens, a `: ping` comment every 20 s, and an end afte
 The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival). cron-runner logs `live_wire_forward_failed` when a sheet does not get through.
 
 Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.wire`, `LIVE_WIRE_TOKEN` set, a public domain; on cron-runner's service, `LIVE_WIRE_URL` (the wire's private URL, `http://<service>.railway.internal:<port>`) and `LIVE_WIRE_TOKEN` (a reference to the wire's). Run it locally with `LIVE_WIRE_TOKEN=dev go run ./cmd/live-wire`.
+
+## Durable flows on Restate
+
+Restate runs the work that touches several services as durable flows: each step's result is
+saved before the next line runs, and a flow that has to wait (until a pickup's time, say) holds a
+timer in Restate instead of a row on the event bus. The plan is Backboard row `restate-flows`;
+this is its step 1, the pilot: scheduled pickups on James's Finest Team (21) and Minomjep (24).
+
+```
+the desk ── POST /teams/{id}/pickups ──► backend (checks it, takes an id from the table's sequence)
+                                            │  POST Pickup/{id}/schedule (idempotency-key), waits
+                                            ▼
+                                         restate (Dockerfile.restate) ── calls ──► flows (cmd/flows)
+                                                                                     │ step "write": POST backend /v1/internal/flows/pickups/{id}/write
+                                                                                     │ then a delayed "fire" to itself, for the first attempt
+                                         ... at that time ...                        │ step "attempt": POST .../attempt (the executor's own attempt)
+                                                                                     ▼ still pending: "fire" again at its retry time; ended: cleared
+```
+
+The Pickup object (`internal/flows/pickup.go`) has three handlers: `schedule` and `cancel`, the
+commands the backend sends through Restate's ingress, and `fire`, its private timer. One handler
+runs at a time per pickup, so a cancel waits for a running attempt. The steps are the backend's
+routes (`/v1/internal/flows/...`, pipeline token): every business outcome is a 200 answer, so
+Restate retries a step only when the call itself failed (three tries for a command a person waits
+on, backoff up to six hours for an attempt). The rows the object times say `timed_by = 'restate'`
+(backend migration 0077): they record no due event, and cron-runner's pickup runs never claim them.
+
+The flows service holds nothing between calls and polls nothing. At startup it registers itself
+with Restate's admin API (once; retried for three minutes until Restate lists this build's
+handlers, since during a deploy the address can still reach the old container).
+
+| Variable (flows) | Default | |
+|---|---|---|
+| `BACKEND_INTERNAL_URL` | required | The backend's private URL (`http://${{api.RAILWAY_PRIVATE_DOMAIN}}:${{api.PORT}}`). |
+| `PIPELINE_API_TOKEN` | required | The bearer the step routes take (a reference to the api's). |
+| `RESTATE_ADMIN_URL` | — | Restate's admin API (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:9070`). Unset: no registration. |
+| `FLOWS_SELF_URL` | `http://$RAILWAY_PRIVATE_DOMAIN:$PORT` | This service, as Restate reaches it. |
+| `PORT` | `9080` | |
+
+Railway: `restate` from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.restate`, a volume at
+`/restate-data`, `RESTATE_ADVERTISED_HOST=${{RAILWAY_PRIVATE_DOMAIN}}`, no public domain (its UI is
+the admin port, 9070, reached over the private network). `flows` with
+`RAILWAY_DOCKERFILE_PATH=Dockerfile.flows`, the variables above, health check `/health`, no public
+domain. The backend's `RESTATE_INGRESS_URL` (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:8080`)
+turns the pilot on; removing it turns it off for new pickups (pending ones go back to the events
+with the update in migration 0077's header).
+
+Locally: `go test ./internal/flows/` runs the unit tests; with `RESTATE_SERVER_BIN` set to a
+`restate-server` binary (the npm package `@restatedev/restate-server-linux-x64`, as CI fetches it)
+it also runs the object end to end against a fake backend.
 
 ## Logging
 

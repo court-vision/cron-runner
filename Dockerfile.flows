@@ -1,0 +1,24 @@
+# The flows service (cmd/flows): the durable flows Restate calls (Backboard row
+# restate-flows). Its own Railway service, built from this repo with
+# RAILWAY_DOCKERFILE_PATH=Dockerfile.flows. Restate's server is Dockerfile.restate.
+FROM golang:1.25-alpine AS builder
+
+WORKDIR /app
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o flows ./cmd/flows
+
+FROM scratch
+
+COPY --from=builder /app/flows /flows
+
+# Railway injects PORT; 9080 otherwise. Restate calls it over HTTP/2 (h2c) on the
+# private network; GET /health answers over HTTP/1.1 too.
+EXPOSE 9080
+
+CMD ["/flows"]

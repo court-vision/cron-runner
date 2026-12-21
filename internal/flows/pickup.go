@@ -1,0 +1,164 @@
+// Package flows holds the durable flows that run on Restate (Backboard row
+// restate-flows). Step 1, the pilot: the Pickup object.
+//
+// A pickup is a command. The backend checks it against the board and the pool,
+// takes an id from the table's sequence, and calls Pickup/{id}/schedule through
+// Restate's ingress, waiting for the answer. The object's first step stores the
+// row (the backend's write route, an upsert by that id), and its next line sends
+// fire to itself, delayed to the row's first attempt. Nothing else knows when
+// that is: no trigger, no due event, no clock.
+//
+// fire asks the backend to make one attempt. A row that is still pending after
+// it (ESPN busy, a waiver period, the day before's first tip not reached) answers
+// when it is due next, and the object sends fire to itself again for then. A row
+// that ended clears the object.
+//
+// cancel is a command too: the backend's cancel route marks the row, and the
+// object cancels the timer it kept, by the invocation id it saved, so nothing
+// fires for a cancelled pickup.
+//
+// One handler runs at a time per pickup (a Virtual Object), so a cancel waits
+// for an attempt that is running and never races it. Handlers last seconds and
+// all waiting is a delayed message, so a deploy of this service only ever runs
+// whole handlers.
+package flows
+
+import (
+	"time"
+
+	restate "github.com/restatedev/sdk-go"
+)
+
+// PickupName is the object's name in Restate (and in the backend's ingress calls).
+const PickupName = "Pickup"
+
+// State keys.
+const (
+	timerKey = "timer"  // the invocation id of the pending fire
+	dueKey   = "due_at" // when it fires, for anyone reading the object's state in the UI
+)
+
+// A person waits on a command: three tries, then the error goes back to the desk.
+func commandRetry() []restate.RunOption {
+	return []restate.RunOption{
+		restate.WithMaxRetryAttempts(3),
+		restate.WithInitialRetryInterval(200 * time.Millisecond),
+		restate.WithRetryIntervalFactor(2),
+	}
+}
+
+// Nobody waits on an attempt: retry with backoff up to a minute apart, and give
+// up after six hours (by then the pickup's day has nearly always passed; the row
+// stays pending, and the failed invocation shows in Restate's UI).
+func backgroundRetry() []restate.RunOption {
+	return []restate.RunOption{
+		restate.WithInitialRetryInterval(time.Second),
+		restate.WithMaxRetryInterval(time.Minute),
+		restate.WithRetryIntervalFactor(2),
+		restate.WithMaxRetryDuration(6 * time.Hour),
+	}
+}
+
+// Pickup is the object's handlers, over the backend's step routes.
+type Pickup struct {
+	Backend *Backend
+}
+
+// Definition is what the flows service serves: schedule, cancel and the
+// private fire (only the object sends it, never the ingress).
+func (p Pickup) Definition() restate.ServiceDefinition {
+	return restate.NewObject(PickupName,
+		restate.WithDocumentation("A scheduled pickup, keyed by its id in usr.scheduled_pickups: stores it, "+
+			"makes it at its time, retries it, and cancels it."),
+	).
+		Handler("schedule", restate.NewObjectHandler(p.Schedule)).
+		Handler("cancel", restate.NewObjectHandler(p.Cancel)).
+		Handler("fire", restate.NewObjectHandler(p.Fire, restate.WithIngressPrivate(true)))
+}
+
+// Schedule stores the pickup and times its first attempt. It answers the stored
+// row (outcome stored), or duplicate when that player already has a pending
+// pickup on the team (nothing is stored, nothing is timed).
+func (p Pickup) Schedule(ctx restate.ObjectContext, cmd SchedulePickup) (StepAnswer, error) {
+	id := restate.Key(ctx)
+	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
+		return p.Backend.WritePickup(rc, id, cmd)
+	}, append(commandRetry(), restate.WithName("write"))...)
+	if err != nil {
+		return StepAnswer{}, err
+	}
+	if answer.Outcome == Stored {
+		if err := arm(ctx, answer.DueAt); err != nil {
+			return StepAnswer{}, err
+		}
+	}
+	return answer, nil
+}
+
+// Cancel cancels the pickup. It answers cancelled, not_pending, in_progress (an
+// attempt's write is out with no answer yet: it can't be called back) or
+// not_found (not this team's, which leaves the object as it is).
+func (p Pickup) Cancel(ctx restate.ObjectContext, cmd CancelPickup) (StepAnswer, error) {
+	id := restate.Key(ctx)
+	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
+		return p.Backend.CancelPickup(rc, id, cmd.TeamID)
+	}, append(commandRetry(), restate.WithName("cancel"))...)
+	if err != nil {
+		return StepAnswer{}, err
+	}
+	if answer.Outcome == Cancelled || answer.Outcome == NotPending {
+		if err := arm(ctx, nil); err != nil {
+			return StepAnswer{}, err
+		}
+	}
+	return answer, nil
+}
+
+// Fire is the timer: make one attempt, and time the next one while the pickup
+// is pending.
+func (p Pickup) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, error) {
+	held, err := restate.Get[string](ctx, timerKey)
+	if err != nil {
+		return restate.Void{}, err
+	}
+	if held != ctx.Request().ID {
+		return restate.Void{}, nil // a timer a cancel replaced as it came due: not this object's any more
+	}
+	restate.Clear(ctx, timerKey)
+	id := restate.Key(ctx)
+	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
+		return p.Backend.AttemptPickup(rc, id)
+	}, append(backgroundRetry(), restate.WithName("attempt"))...)
+	if err != nil {
+		return restate.Void{}, err
+	}
+	return restate.Void{}, arm(ctx, answer.DueAt)
+}
+
+// arm cancels the timer the object holds, if any, then sends fire to itself for
+// dueAt, or clears the object when there is nothing left to time.
+func arm(ctx restate.ObjectContext, dueAt *time.Time) error {
+	old, err := restate.Get[string](ctx, timerKey)
+	if err != nil {
+		return err
+	}
+	if old != "" {
+		restate.CancelInvocation(ctx, old)
+	}
+	if dueAt == nil {
+		restate.ClearAll(ctx)
+		return nil
+	}
+	// The delay is measured from a journaled now, so a replay sends the same message.
+	now, err := restate.Run(ctx, func(restate.RunContext) (time.Time, error) {
+		return time.Now().UTC(), nil
+	}, restate.WithName("now"))
+	if err != nil {
+		return err
+	}
+	delay := max(dueAt.Sub(now), 0)
+	fire := restate.ObjectSend(ctx, PickupName, restate.Key(ctx), "fire").Send(restate.Void{}, restate.WithDelay(delay))
+	restate.Set(ctx, timerKey, fire.GetInvocationId())
+	restate.Set(ctx, dueKey, dueAt.UTC().Format(time.RFC3339))
+	return nil
+}

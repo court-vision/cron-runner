@@ -1,0 +1,32 @@
+# Restate's server for Court Vision (Backboard row restate-flows): its own Railway
+# service, built from this repo with RAILWAY_DOCKERFILE_PATH=Dockerfile.restate.
+# One node, its log and state on a Railway volume at /restate-data, reachable on
+# the private network only (ingress 8080, admin and its UI 9070). The settings
+# are here rather than in Railway's variables so a change is reviewed like code.
+# Set on Railway itself: RESTATE_ADVERTISED_HOST=${{RAILWAY_PRIVATE_DOMAIN}}.
+#
+# Upgrades are rare and pinned: bump the tag here and RESTATE_VERSION in
+# .github/workflows/ci.yml together (CI checks they match), read Restate's
+# release notes first, and deploy on a quiet hour.
+FROM docker.io/restatedev/restate:1.8.2
+
+# - The node name is fixed: a node keeps its name for the life of its data (the
+#   default, the hostname, changes on every deploy).
+# - Railway's private network is IPv6; binding '::' takes IPv4 too.
+# - Partitions are fixed when the cluster is first made. Four is plenty for one node.
+# - Memory is most of the Railway bill. Restate's defaults assume a machine of its
+#   own (2 GiB of RocksDB alone); these keep one idle node near 125 MB, measured
+#   locally on 1.8.2.
+# - A finished invocation's journal stays readable in the UI for a week.
+ENV RESTATE_BASE_DIR=/restate-data \
+    RESTATE_NODE_NAME=court-vision-1 \
+    RESTATE_CLUSTER_NAME=court-vision \
+    RESTATE_BIND_IP=:: \
+    RESTATE_DEFAULT_NUM_PARTITIONS=4 \
+    RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE="192 MiB" \
+    RESTATE_BIFROST__RECORD_CACHE_MEMORY_SIZE="16 MiB" \
+    RESTATE_ADMIN__QUERY_ENGINE__MEMORY_SIZE="64 MiB" \
+    RESTATE_WORKER__INVOKER__MEMORY_LIMIT="64 MiB" \
+    RESTATE_DEFAULT_JOURNAL_RETENTION="7d" \
+    RESTATE_DISABLE_TELEMETRY=true \
+    RESTATE_LOG_FORMAT=json

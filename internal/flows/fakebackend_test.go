@@ -1,0 +1,167 @@
+package flows
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// fakeBackend stands in for the backend's three pickup step routes: rows in
+// memory, attempts scripted per pickup, every call counted.
+type fakeBackend struct {
+	mu      sync.Mutex
+	token   string
+	rows    map[string]*fakeRow
+	scripts map[string][]string // per pickup: "defer:<seconds>" or "settle:<status>", in turn
+	calls   []string            // "<route> <id>"
+}
+
+type fakeRow struct {
+	ID          string     `json:"id"`
+	TeamID      int        `json:"team_id"`
+	AddPlayerID int        `json:"add_player_id"`
+	Status      string     `json:"status"`
+	Attempts    int        `json:"attempts"`
+	NotBeforeAt time.Time  `json:"not_before_at"`
+	NextAttempt *time.Time `json:"next_attempt_at"`
+}
+
+func newFakeBackend(token string) *fakeBackend {
+	return &fakeBackend{token: token, rows: map[string]*fakeRow{}, scripts: map[string][]string{}}
+}
+
+func (f *fakeBackend) script(id string, steps ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.scripts[id] = steps
+}
+
+func (f *fakeBackend) callsFor(id string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []string{}
+	for _, c := range f.calls {
+		route, of, _ := strings.Cut(c, " ")
+		if of == id {
+			out = append(out, route)
+		}
+	}
+	return out
+}
+
+func (f *fakeBackend) status(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r := f.rows[id]; r != nil {
+		return r.Status
+	}
+	return ""
+}
+
+func (r *fakeRow) due() time.Time {
+	if r.NextAttempt != nil && r.NextAttempt.After(r.NotBeforeAt) {
+		return *r.NextAttempt
+	}
+	return r.NotBeforeAt
+}
+
+func answerOf(outcome string, r *fakeRow, errBody map[string]any) StepAnswer {
+	a := StepAnswer{Outcome: outcome, Error: errBody}
+	if r != nil {
+		raw, _ := json.Marshal(r)
+		_ = json.Unmarshal(raw, &a.Pickup)
+		if r.Status == "pending" {
+			d := r.due()
+			a.DueAt = &d
+		}
+	}
+	return a
+}
+
+func (f *fakeBackend) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	parts := strings.Split(strings.Trim(req.URL.Path, "/"), "/") // v1 internal flows pickups {id} {route}
+	if req.Method != http.MethodPost || len(parts) != 6 || strings.Join(parts[:4], "/") != "v1/internal/flows/pickups" {
+		http.Error(w, `{"message":"no such route"}`, http.StatusNotFound)
+		return
+	}
+	if req.Header.Get("Authorization") != "Bearer "+f.token {
+		http.Error(w, `{"message":"bad token"}`, http.StatusUnauthorized)
+		return
+	}
+	id, route := parts[4], parts[5]
+	var body map[string]any
+	_ = json.NewDecoder(req.Body).Decode(&body)
+
+	f.mu.Lock()
+	f.calls = append(f.calls, route+" "+id)
+	var a StepAnswer
+	switch route {
+	case "write":
+		a = f.write(id, body)
+	case "cancel":
+		a = f.cancel(id, body)
+	case "attempt":
+		a = f.attempt(id)
+	}
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "message": route, "data": a})
+}
+
+func (f *fakeBackend) write(id string, body map[string]any) StepAnswer {
+	if r := f.rows[id]; r != nil {
+		return answerOf("stored", r, nil)
+	}
+	team, player := int(body["team_id"].(float64)), int(body["add_player_id"].(float64))
+	for _, other := range f.rows {
+		if other.TeamID == team && other.AddPlayerID == player && other.Status == "pending" {
+			return answerOf("duplicate", nil, map[string]any{"error_code": "SCHEDULED_PICKUP_DUPLICATE",
+				"message": "A pickup for that player is already scheduled"})
+		}
+	}
+	at, _ := time.Parse(time.RFC3339Nano, body["not_before_at"].(string))
+	f.rows[id] = &fakeRow{ID: id, TeamID: team, AddPlayerID: player, Status: "pending", NotBeforeAt: at}
+	return answerOf("stored", f.rows[id], nil)
+}
+
+func (f *fakeBackend) cancel(id string, body map[string]any) StepAnswer {
+	r := f.rows[id]
+	if r == nil || r.TeamID != int(body["team_id"].(float64)) {
+		return answerOf("not_found", nil, nil)
+	}
+	if r.Status != "pending" {
+		return answerOf("not_pending", r, nil)
+	}
+	r.Status = "cancelled"
+	return answerOf("cancelled", r, nil)
+}
+
+func (f *fakeBackend) attempt(id string) StepAnswer {
+	r := f.rows[id]
+	if r == nil {
+		return answerOf("not_found", nil, nil)
+	}
+	if r.Status != "pending" {
+		return answerOf("settled", r, nil)
+	}
+	if r.due().After(time.Now().Add(50 * time.Millisecond)) {
+		return answerOf("waiting", r, nil)
+	}
+	r.Attempts++
+	step := "settle:executed"
+	if s := f.scripts[id]; len(s) > 0 {
+		step, f.scripts[id] = s[0], s[1:]
+	}
+	kind, value, _ := strings.Cut(step, ":")
+	if kind == "defer" {
+		secs, _ := strconv.ParseFloat(value, 64)
+		next := time.Now().Add(time.Duration(secs * float64(time.Second)))
+		r.NextAttempt = &next
+	} else {
+		r.Status, r.NextAttempt = value, nil
+	}
+	return answerOf("attempted", r, nil)
+}

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The Restate server the flows' end-to-end test runs against. Keep in step with Dockerfile.restate.
+  RESTATE_VERSION: "1.8.2"
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Format
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Restate server
+        # The same release as the image, from Restate's npm package (a single static binary).
+        run: |
+          curl -fsSL "https://registry.npmjs.org/@restatedev/restate-server-linux-x64/-/restate-server-linux-x64-${RESTATE_VERSION}.tgz" | tar xz -C "$RUNNER_TEMP"
+          echo "RESTATE_SERVER_BIN=$RUNNER_TEMP/package/bin/restate-server" >> "$GITHUB_ENV"
+
+      - name: Tests
+        run: go test -count=1 ./...
+
+      - name: Restate image pin matches
+        run: grep -q "restatedev/restate:${RESTATE_VERSION}" Dockerfile.restate
+
+      - name: Images build
+        run: |
+          docker build -q -f Dockerfile -t cron-runner .
+          docker build -q -f Dockerfile.wire -t live-wire .
+          docker build -q -f Dockerfile.flows -t flows .
