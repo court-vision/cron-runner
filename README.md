@@ -389,8 +389,12 @@ handlers, since during a deploy the address can still reach the old container).
 | `PORT` | `9080` | |
 
 Railway: `restate` from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.restate`, a volume at
-`/restate-data`, `RESTATE_ADVERTISED_HOST=${{RAILWAY_PRIVATE_DOMAIN}}`, no public domain (its UI is
-the admin port, 9070, reached over the private network). `flows` with
+`/restate-data`, `PORT=9070` (so Railway's health check reads the admin API's `/health`), no public
+domain (its UI is the admin port, 9070, reached over the private network). The node advertises
+127.0.0.1 (in the Dockerfile): on a first boot it provisions the cluster through its own address,
+and the private domain resolves only once a deployment is up. If the flows service starts while
+Restate is down for more than its three minutes of registering, redeploy flows once Restate is up
+(a registration is kept on Restate's volume, so this is only a first-boot or lost-volume matter). `flows` with
 `RAILWAY_DOCKERFILE_PATH=Dockerfile.flows`, the variables above, health check `/health`, no public
 domain. The backend's `RESTATE_INGRESS_URL` (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:8080`)
 turns the pilot on; removing it turns it off for new pickups (pending ones go back to the events
