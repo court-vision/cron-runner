@@ -89,14 +89,12 @@ func TestPickupEndToEnd(t *testing.T) {
 		if got := fake.callsFor(id); !reflect.DeepEqual(got, []string{"write"}) {
 			t.Fatalf("the write is done before the call returns: %v", got)
 		}
-		if _, ok := objectState(t, id)["timer"]; !ok {
-			t.Fatal("no timer held")
-		}
-		waitUntil(t, func() bool { return fake.status(id) == "executed" })
+		waitUntil(t, "a timer held", func() bool { return hasTimer(t, id) })
+		waitUntil(t, "the pickup made", func() bool { return fake.status(id) == "executed" })
 		if got := fake.callsFor(id); !reflect.DeepEqual(got, []string{"write", "attempt", "attempt"}) {
 			t.Fatalf("due once, deferred once, made: %v", got)
 		}
-		waitUntil(t, func() bool { return len(objectState(t, id)) == 0 }) // the object clears itself
+		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
 	})
 
 	t.Run("cancel stops the timer", func(t *testing.T) {
@@ -105,9 +103,7 @@ func TestPickupEndToEnd(t *testing.T) {
 		if a := call(t, id, "cancel", CancelPickup{TeamID: 2}, ""); a.Outcome != Cancelled {
 			t.Fatalf("cancel = %+v", a)
 		}
-		if s := objectState(t, id); len(s) != 0 {
-			t.Fatalf("state left: %v", s)
-		}
+		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
 		time.Sleep(3 * time.Second) // past its time: nothing fires
 		if got := fake.callsFor(id); !reflect.DeepEqual(got, []string{"write", "cancel"}) {
 			t.Fatalf("calls = %v", got)
@@ -117,10 +113,12 @@ func TestPickupEndToEnd(t *testing.T) {
 	t.Run("another team's cancel changes nothing", func(t *testing.T) {
 		id := newID()
 		call(t, id, "schedule", scheduleCmd(3, 30*time.Second), "")
+		waitUntil(t, "a timer held", func() bool { return hasTimer(t, id) })
 		if a := call(t, id, "cancel", CancelPickup{TeamID: 99}, ""); a.Outcome != "not_found" {
 			t.Fatalf("cancel = %+v", a)
 		}
-		if _, ok := objectState(t, id)["timer"]; !ok {
+		time.Sleep(time.Second) // give a wrongly cleared state time to show in the SQL view
+		if !hasTimer(t, id) {
 			t.Fatal("the timer went")
 		}
 		call(t, id, "cancel", CancelPickup{TeamID: 3}, "")
@@ -187,7 +185,14 @@ func call(t *testing.T, id, handler string, body any, key string) StepAnswer {
 	return a
 }
 
-// objectState is the Pickup object's state for id, read from Restate's SQL API.
+// hasTimer says whether the Pickup object for id holds a timer.
+func hasTimer(t *testing.T, id string) bool {
+	_, ok := objectState(t, id)["timer"]
+	return ok
+}
+
+// objectState is the Pickup object's state for id, read from Restate's SQL API. The SQL
+// view can trail a finished command by a moment, so checks on it wait (waitUntil).
 func objectState(t *testing.T, id string) map[string]string {
 	t.Helper()
 	q, _ := json.Marshal(map[string]string{"query": "SELECT key, value_utf8 FROM state WHERE service_name = 'Pickup' " +
@@ -216,7 +221,7 @@ func objectState(t *testing.T, id string) map[string]string {
 	return state
 }
 
-func waitUntil(t *testing.T, check func() bool) {
+func waitUntil(t *testing.T, what string, check func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -225,5 +230,5 @@ func waitUntil(t *testing.T, check func() bool) {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	t.Fatal("timed out")
+	t.Fatalf("timed out waiting for %s", what)
 }
