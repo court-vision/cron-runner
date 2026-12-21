@@ -395,7 +395,7 @@ lists it, the process exits with an error and Railway starts it again.
 | `PIPELINE_API_TOKEN` | required | The bearer the step routes take (a reference to the api's). |
 | `RESTATE_ADMIN_URL` | — | Restate's admin API (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:9070`). Unset: no registration. |
 | `FLOWS_SELF_URL` | `http://$RAILWAY_PRIVATE_DOMAIN:$PORT` | This service, as Restate reaches it. |
-| `RESTATE_IDENTITY_KEYS` | — | Restate's request identity public key (`publickeyv1_...`; comma-separated while a key rotates). Set, only requests Restate signed are served (anything else gets a 401 before a handler runs; `/health` stays open). Unset, any caller is served, with a warning at startup. |
+| `RESTATE_IDENTITY_KEYS` | required | Restate's request identity public key (`publickeyv1_...`; comma-separated while a key rotates): only requests Restate signed are served (anything else gets a 401 before a handler runs; `/health` stays open). `off` serves any caller, with a warning at startup: for a local run only. |
 | `PORT` | `9080` | |
 
 Restate signs what it sends with an ed25519 key that its image makes on the first boot, on its volume
@@ -404,6 +404,28 @@ private key never leaves Restate's container. Restate logs the public half at st
 identity key`, `kid: publickeyv1_...`): that goes in flows' `RESTATE_IDENTITY_KEYS`. A new volume makes a new
 key, and flows refuses Restate until its kid is set. To rotate: delete the file, restart Restate, and set
 the new kid on flows beside the old one; then drop the old one.
+
+Who can do what on the private network. Restate has no authentication of its own on its ingress or
+its admin API (by design: its docs leave that to the network), and Railway's private network reaches
+every service in the project. So the checks are ours:
+
+- A command (`schedule`, `cancel`) runs only when the backend signed it: the `x-cv-command` header is
+  `v1=` and the HMAC-SHA256, under the pipeline token, of `Pickup/{id}/{handler}`, a newline and the
+  body as sent (`internal/flows/command.go`). Anything else is a terminal 401 before any step, so a
+  service without the token can't reach the step routes through flows. `fire` is private to Restate.
+- flows serves only what Restate signed (request identity, above), so a call that skips Restate can't
+  run a handler either.
+- The admin API (9070: registering deployments, the UI, the object state) has no credential. A peer
+  that reaches it can read pickups' state (ids, players, times) and re-register or remove the
+  deployment, which stops the pilot's pickups; it can't sign a command or call the backend's step
+  routes, so it can't move a roster. It has no public domain; keeping it that way, and the project's
+  services our own, is the boundary.
+
+An operator who cancels a running `fire` in Restate's UI stops that pickup's only timer: the object
+shows `stopped: true` and no `due_at`, and the row stays pending in the backend. To hand it back to the
+event bus, so the executor's runs take it at its time:
+`UPDATE usr.scheduled_pickups SET timed_by = 'events' WHERE id = <id> AND status = 'pending' AND timed_by = 'restate';`
+(migration 0077's trigger records its due event). A cancel from the desk still works on it.
 
 Deploys: an invocation can outlive a deploy (the write retries for up to six hours), and Restate retries it
 at the same address, so it replays its journal on the new build. A change to the order, names or inputs of

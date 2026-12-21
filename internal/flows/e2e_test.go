@@ -32,6 +32,7 @@ import (
 )
 
 const (
+	testToken = "test-token"
 	ingress   = "http://127.0.0.1:8080"
 	admin     = "http://127.0.0.1:9070"
 	flowsAddr = "127.0.0.1:19080"
@@ -45,7 +46,7 @@ func TestPickupEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	fake := newFakeBackend("test-token")
+	fake := newFakeBackend(testToken)
 	backend := httptest.NewServer(fake)
 	defer backend.Close()
 
@@ -70,7 +71,7 @@ func TestPickupEndToEnd(t *testing.T) {
 		}
 	}()
 
-	pickup := Pickup{Backend: NewBackend(backend.URL, "test-token"), RetryFirst: time.Second, RetryMax: 2 * time.Second}
+	pickup := Pickup{Backend: NewBackend(backend.URL, testToken), RetryFirst: time.Second, RetryMax: 2 * time.Second}
 	handler, err := server.NewRestate().Bind(pickup.Definition()).WithIdentityV1(identity).Handler()
 	if err != nil {
 		t.Fatal(err)
@@ -204,6 +205,57 @@ func TestPickupEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("a command the backend didn't sign is refused", func(t *testing.T) {
+		id := newID()
+		raw, _ := json.Marshal(scheduleCmd(9, time.Minute))
+		for _, signature := range []string{
+			"",      // none
+			"v1=00", // made up
+			SignCommand("other", PickupName, id, "schedule", raw),       // another key
+			SignCommand(testToken, PickupName, id+"1", "schedule", raw), // another pickup's
+			SignCommand(testToken, PickupName, id, "cancel", raw),       // another command's
+		} {
+			if status, out := send(t, id, "schedule", raw, "", signature); status == http.StatusOK {
+				t.Fatalf("signature %q accepted: %s", signature, out)
+			}
+		}
+		other, _ := json.Marshal(scheduleCmd(10, time.Minute)) // a signature for another body
+		if status, _ := send(t, id, "schedule", raw, "", SignCommand(testToken, PickupName, id, "schedule", other)); status == http.StatusOK {
+			t.Fatal("a signature for another body accepted")
+		}
+		if got := fake.callsFor(id); len(got) != 0 {
+			t.Fatalf("an unsigned command reached the backend: %v", got)
+		}
+		if s := objectState(t, id); len(s) != 0 {
+			t.Fatalf("state left: %v", s)
+		}
+	})
+
+	t.Run("a fire an operator cancels is marked stopped", func(t *testing.T) {
+		id := newID()
+		fake.script(id, "hold", "defer:1")
+		call(t, id, "schedule", scheduleCmd(11, time.Second), "")
+		var timer string
+		waitUntil(t, "a timer held", func() bool { timer = strings.Trim(objectState(t, id)["timer"], `"`); return timer != "" })
+		waitUntil(t, "the attempt running", func() bool { return fake.isHolding(id) })
+		cancelInvocation(t, timer)
+		time.Sleep(time.Second) // the cancel reaches the running fire before its call answers
+		fake.letGo()
+		waitUntil(t, "the fire marked stopped", func() bool { return objectState(t, id)["stopped"] == "true" })
+		state := objectState(t, id)
+		if _, due := state["due_at"]; due || state["timer"] != "" {
+			t.Fatalf("a stopped fire still shows a timer: %v", state)
+		}
+		time.Sleep(3 * time.Second) // past the deferred try: nothing fires
+		if got := fake.callsFor(id); !reflect.DeepEqual(got, []string{"write", "attempt"}) {
+			t.Fatalf("calls = %v", got)
+		}
+		if a := call(t, id, "cancel", CancelPickup{TeamID: 11}, ""); a.Outcome != Cancelled {
+			t.Fatalf("cancel = %+v", a)
+		}
+		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
+	})
+
 	t.Run("fire is not reachable from outside", func(t *testing.T) {
 		id := newID()
 		resp, err := http.Post(ingress+"/Pickup/"+id+"/fire", "application/json", nil)
@@ -237,13 +289,32 @@ func identityKey(t *testing.T, dir string) (string, string) {
 	return file, "publickeyv1_" + base58.Encode(pub)
 }
 
+// call sends a command through Restate's ingress, signed as the backend signs it.
 func call(t *testing.T, id, handler string, body any, key string) StepAnswer {
 	t.Helper()
 	raw, _ := json.Marshal(body)
+	status, out := send(t, id, handler, raw, key, SignCommand(testToken, PickupName, id, handler, raw))
+	if status != http.StatusOK {
+		t.Fatalf("%s %s: %d %s", handler, id, status, out)
+	}
+	var a StepAnswer
+	if err := json.Unmarshal(out, &a); err != nil {
+		t.Fatalf("%s: %s", err, out)
+	}
+	return a
+}
+
+// send posts raw to the handler through Restate's ingress, with the signature
+// given (none when empty), and answers the status and body.
+func send(t *testing.T, id, handler string, raw []byte, key, signature string) (int, []byte) {
+	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, ingress+"/Pickup/"+id+"/"+handler, bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
 	if key != "" {
 		req.Header.Set("idempotency-key", key)
+	}
+	if signature != "" {
+		req.Header.Set(CommandHeader, signature)
 	}
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
@@ -251,14 +322,7 @@ func call(t *testing.T, id, handler string, body any, key string) StepAnswer {
 	}
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("%s %s: %d %s", handler, id, resp.StatusCode, out)
-	}
-	var a StepAnswer
-	if err := json.Unmarshal(out, &a); err != nil {
-		t.Fatalf("%s: %s", err, out)
-	}
-	return a
+	return resp.StatusCode, out
 }
 
 // hasTimer says whether the Pickup object for id holds a timer.
@@ -295,6 +359,22 @@ func objectState(t *testing.T, id string) map[string]string {
 		state[r.Key] = r.Value
 	}
 	return state
+}
+
+// cancelInvocation cancels a running invocation through the admin API, as an
+// operator does from Restate's UI.
+func cancelInvocation(t *testing.T, invocation string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPatch, admin+"/invocations/"+invocation+"/cancel", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		t.Fatalf("cancel %s: %d %s", invocation, resp.StatusCode, out)
+	}
 }
 
 func waitUntil(t *testing.T, what string, check func() bool) {

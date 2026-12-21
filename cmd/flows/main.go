@@ -40,11 +40,12 @@ func main() {
 	}
 	// Restate signs each request it sends (request identity); with its public
 	// key set, a request anyone else sends on the private network is refused
-	// (401) before any handler runs. Only Railway's health check is served unsigned.
-	if len(cfg.IdentityKeys) > 0 {
-		endpoint = endpoint.WithIdentityV1(cfg.IdentityKeys...)
+	// (401) before any handler runs. Only Railway's health check is served
+	// unsigned. The config requires the key; "off" is for a local run.
+	if cfg.Unsigned {
+		log.Warn().Msg("RESTATE_IDENTITY_KEYS=off: requests are served without checking they come from Restate")
 	} else {
-		log.Warn().Msg("RESTATE_IDENTITY_KEYS unset: requests are served without checking they come from Restate")
+		endpoint = endpoint.WithIdentityV1(cfg.IdentityKeys...)
 	}
 	handler, err := endpoint.Handler()
 	if err != nil {

@@ -21,6 +21,11 @@
 // object cancels the timer it kept, by the invocation id it saved, so nothing
 // fires for a cancelled pickup.
 //
+// Restate's ingress takes calls from anything on the private network, so the two
+// commands run only when the backend signed them (command.go); fire is private
+// to Restate. Restate signs what it sends to this service in turn (request
+// identity), so a call that skips Restate is refused too.
+//
 // One handler runs at a time per pickup (a Virtual Object), so a cancel waits
 // for an attempt that is running and never races it. That is also why fire
 // makes one call and never retries it in place: every wait between tries is a
@@ -49,9 +54,10 @@ const PickupName = "Pickup"
 
 // State keys.
 const (
-	timerKey  = "timer"  // the invocation id of the pending fire
-	dueKey    = "due_at" // when it fires, for anyone reading the object's state in the UI
-	missedKey = "missed" // attempts in a row the backend didn't answer (cleared by one it answers)
+	timerKey   = "timer"   // the invocation id of the pending fire
+	dueKey     = "due_at"  // when it fires, for anyone reading the object's state in the UI
+	missedKey  = "missed"  // attempts in a row the backend didn't answer (cleared by one it answers)
+	stoppedKey = "stopped" // an operator cancelled the running fire: nothing is timed (see the README)
 )
 
 // How fire times the next try after an attempt the backend didn't answer, when
@@ -123,6 +129,9 @@ func (p Pickup) Definition() restate.ServiceDefinition {
 // not timed), duplicate when that player already has a pending pickup on the
 // team, or conflict when the id is another pickup's (nothing stored or timed).
 func (p Pickup) Schedule(ctx restate.ObjectContext, cmd SchedulePickup) (StepAnswer, error) {
+	if err := checkCommand(ctx, p.Backend.Token, "schedule"); err != nil {
+		return StepAnswer{}, err
+	}
 	id := restate.Key(ctx)
 	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
 		return p.Backend.WritePickup(rc, id, cmd)
@@ -142,6 +151,9 @@ func (p Pickup) Schedule(ctx restate.ObjectContext, cmd SchedulePickup) (StepAns
 // attempt's write is out with no answer yet: it can't be called back) or
 // not_found (not this team's, which leaves the object as it is).
 func (p Pickup) Cancel(ctx restate.ObjectContext, cmd CancelPickup) (StepAnswer, error) {
+	if err := checkCommand(ctx, p.Backend.Token, "cancel"); err != nil {
+		return StepAnswer{}, err
+	}
 	id := restate.Key(ctx)
 	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
 		return p.Backend.CancelPickup(rc, id, cmd.TeamID)
@@ -183,7 +195,14 @@ func (p Pickup) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, e
 	}, restate.WithMaxRetryAttempts(1), restate.WithName("attempt"))
 	if err != nil {
 		if cancelled(err) {
-			return restate.Void{}, err // an operator cancelled this fire in Restate's UI: leave it stopped
+			// An operator cancelled this fire in Restate's UI: leave it stopped, and say so in the
+			// state rather than show a due time nothing will keep. The row is still pending in the
+			// backend; the README says how to hand it back to the event bus.
+			restate.Clear(ctx, dueKey)
+			restate.Clear(ctx, missedKey)
+			restate.Set(ctx, stoppedKey, true)
+			ctx.Log().Warn("pickup fire cancelled by an operator; nothing is timed", "pickup", id)
+			return restate.Void{}, err
 		}
 		return restate.Void{}, p.missed(ctx, err)
 	}

@@ -15,8 +15,10 @@ type fakeBackend struct {
 	mu      sync.Mutex
 	token   string
 	rows    map[string]*fakeRow
-	scripts map[string][]string // per pickup: "defer:<seconds>", "settle:<status>" or "refuse:<http code>", in turn
+	scripts map[string][]string // per pickup: "defer:<seconds>", "settle:<status>", "refuse:<http code>" or "hold", in turn
 	calls   []string            // "<route> <id>"
+	holding string              // the pickup whose attempt a "hold" step keeps waiting
+	release chan struct{}       // lets it go on to its next step
 }
 
 type fakeRow struct {
@@ -30,7 +32,22 @@ type fakeRow struct {
 }
 
 func newFakeBackend(token string) *fakeBackend {
-	return &fakeBackend{token: token, rows: map[string]*fakeRow{}, scripts: map[string][]string{}}
+	return &fakeBackend{token: token, rows: map[string]*fakeRow{}, scripts: map[string][]string{},
+		release: make(chan struct{})}
+}
+
+func (f *fakeBackend) isHolding(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.holding == id
+}
+
+// letGo ends the attempt a "hold" step keeps waiting.
+func (f *fakeBackend) letGo() {
+	select {
+	case f.release <- struct{}{}:
+	case <-time.After(5 * time.Second):
+	}
 }
 
 func (f *fakeBackend) script(id string, steps ...string) {
@@ -94,6 +111,22 @@ func (f *fakeBackend) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	id, route := parts[4], parts[5]
 	var body map[string]any
 	_ = json.NewDecoder(req.Body).Decode(&body)
+
+	if route == "attempt" { // a "hold" step: the call is counted, then waits until the test lets it go
+		f.mu.Lock()
+		hold := len(f.scripts[id]) > 0 && f.scripts[id][0] == "hold"
+		if hold {
+			f.scripts[id] = f.scripts[id][1:]
+			f.holding = id
+		}
+		f.mu.Unlock()
+		if hold {
+			<-f.release
+			f.mu.Lock()
+			f.holding = ""
+			f.mu.Unlock()
+		}
+	}
 
 	f.mu.Lock()
 	f.calls = append(f.calls, route+" "+id)

@@ -7,7 +7,7 @@ func env(m map[string]string) func(string) string { return func(k string) string
 func TestConfigDefaultsAndRailwaysAddress(t *testing.T) {
 	cfg, err := LoadConfig(env(map[string]string{
 		"BACKEND_INTERNAL_URL": "http://backend.railway.internal:8080", "PIPELINE_API_TOKEN": "t",
-		"RAILWAY_PRIVATE_DOMAIN": "flows.railway.internal",
+		"RAILWAY_PRIVATE_DOMAIN": "flows.railway.internal", "RESTATE_IDENTITY_KEYS": "publickeyv1_a",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -16,30 +16,39 @@ func TestConfigDefaultsAndRailwaysAddress(t *testing.T) {
 		t.Fatalf("%+v", cfg)
 	}
 	cfg, _ = LoadConfig(env(map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t",
-		"PORT": "7000", "RAILWAY_PRIVATE_DOMAIN": "flows.railway.internal", "FLOWS_SELF_URL": "http://127.0.0.1:7000"}))
+		"RESTATE_IDENTITY_KEYS": "publickeyv1_a", "PORT": "7000", "RAILWAY_PRIVATE_DOMAIN": "flows.railway.internal", "FLOWS_SELF_URL": "http://127.0.0.1:7000"}))
 	if cfg.SelfURL != "http://127.0.0.1:7000" {
 		t.Fatalf("FLOWS_SELF_URL should win: %+v", cfg)
 	}
 }
 
 func TestConfigNeedsTheBackendAndReadableURLs(t *testing.T) {
-	if _, err := LoadConfig(env(map[string]string{"PIPELINE_API_TOKEN": "t"})); err == nil {
+	if _, err := LoadConfig(env(map[string]string{"PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off"})); err == nil {
 		t.Fatal("no backend accepted")
 	}
-	if _, err := LoadConfig(env(map[string]string{"BACKEND_INTERNAL_URL": "backend:8080", "PIPELINE_API_TOKEN": "t"})); err == nil {
+	if _, err := LoadConfig(env(map[string]string{"BACKEND_INTERNAL_URL": "backend:8080", "PIPELINE_API_TOKEN": "t",
+		"RESTATE_IDENTITY_KEYS": "off"})); err == nil {
 		t.Fatal("a URL without a scheme accepted")
 	}
 }
 
 func TestConfigIdentityKeys(t *testing.T) {
 	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t"}
-	cfg, _ := LoadConfig(env(base))
-	if cfg.IdentityKeys != nil {
-		t.Fatalf("no keys set: %v", cfg.IdentityKeys)
+	for _, unset := range []string{"", " , "} {
+		base["RESTATE_IDENTITY_KEYS"] = unset
+		if _, err := LoadConfig(env(base)); err == nil {
+			t.Fatalf("no keys (%q) accepted: flows would serve any caller", unset)
+		}
 	}
 	base["RESTATE_IDENTITY_KEYS"] = " publickeyv1_a, ,publickeyv1_b "
-	cfg, _ = LoadConfig(env(base))
-	if len(cfg.IdentityKeys) != 2 || cfg.IdentityKeys[0] != "publickeyv1_a" || cfg.IdentityKeys[1] != "publickeyv1_b" {
-		t.Fatalf("keys = %q", cfg.IdentityKeys)
+	cfg, err := LoadConfig(env(base))
+	if err != nil || cfg.Unsigned || len(cfg.IdentityKeys) != 2 || cfg.IdentityKeys[0] != "publickeyv1_a" ||
+		cfg.IdentityKeys[1] != "publickeyv1_b" {
+		t.Fatalf("keys = %q, unsigned %v, %v", cfg.IdentityKeys, cfg.Unsigned, err)
+	}
+	base["RESTATE_IDENTITY_KEYS"] = "off"
+	cfg, err = LoadConfig(env(base))
+	if err != nil || !cfg.Unsigned || cfg.IdentityKeys != nil {
+		t.Fatalf("off = %q, unsigned %v, %v", cfg.IdentityKeys, cfg.Unsigned, err)
 	}
 }
