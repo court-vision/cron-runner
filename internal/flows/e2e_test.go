@@ -70,8 +70,7 @@ func TestPickupEndToEnd(t *testing.T) {
 		}
 	}()
 
-	pickup := Pickup{Backend: NewBackend(backend.URL, "test-token"),
-		AttemptFor: time.Second, RetryFirst: 2 * time.Second, RetryMax: 4 * time.Second}
+	pickup := Pickup{Backend: NewBackend(backend.URL, "test-token"), RetryFirst: time.Second, RetryMax: 2 * time.Second}
 	handler, err := server.NewRestate().Bind(pickup.Definition()).WithIdentityV1(identity).Handler()
 	if err != nil {
 		t.Fatal(err)
@@ -158,10 +157,13 @@ func TestPickupEndToEnd(t *testing.T) {
 
 	t.Run("an attempt the backend refuses is tried again later", func(t *testing.T) {
 		id := newID()
-		fake.script(id, "refuse:401", "refuse:401", "refuse:401", "refuse:401", "settle:executed")
+		fake.script(id, "refuse:401", "refuse:401", "refuse:401", "settle:executed")
 		call(t, id, "schedule", scheduleCmd(6, time.Second), "")
 		waitUntil(t, "a missed attempt timed again", func() bool { return objectState(t, id)["missed"] != "" })
 		waitUntil(t, "the pickup made", func() bool { return fake.status(id) == "executed" })
+		if got := fake.callsFor(id); !reflect.DeepEqual(got, []string{"write", "attempt", "attempt", "attempt", "attempt"}) {
+			t.Fatalf("one call per try, none retried in place: %v", got)
+		}
 		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
 	})
 
@@ -178,12 +180,12 @@ func TestPickupEndToEnd(t *testing.T) {
 		if a := call(t, id, "cancel", CancelPickup{TeamID: 7}, ""); a.Outcome != Cancelled {
 			t.Fatalf("cancel = %+v", a)
 		}
-		if waited := time.Since(start); waited > 5*time.Second {
+		if waited := time.Since(start); waited > 2*time.Second {
 			t.Fatalf("the cancel waited %s behind the retries", waited)
 		}
 		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
 		tried := len(fake.callsFor(id))
-		time.Sleep(5 * time.Second) // past the next try: nothing fires
+		time.Sleep(4 * time.Second) // past the next try: nothing fires
 		if got := fake.callsFor(id); len(got) != tried || got[len(got)-1] != "cancel" {
 			t.Fatalf("calls after the cancel: %v", got)
 		}

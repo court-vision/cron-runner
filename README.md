@@ -373,11 +373,10 @@ The Pickup object (`internal/flows/pickup.go`) has three handlers: `schedule` an
 commands the backend sends through Restate's ingress, and `fire`, its private timer. One handler
 runs at a time per pickup, so a cancel waits for a running attempt. The steps are the backend's
 routes (`/v1/internal/flows/...`, pipeline token): every business outcome is a 200 answer, so
-Restate retries a step only when the call itself failed: three tries for a cancel, backoff up to six
-hours for the write, and about two minutes for an attempt. An attempt that still fails (the backend
-down, or refusing the call) is timed again for later, five minutes out and doubling to an hour, for as
-long as it keeps failing, so the object is free for a cancel between tries and a pickup on Restate
-never loses its timer; the first attempt the backend answers settles a row past its deadline. The
+Restate retries a step only when the call itself failed: three tries for a cancel and backoff up to six
+hours for the write. An attempt is one call: one that fails (the backend down, or refusing the call) is
+timed again for later, 30 seconds out and doubling to an hour, for as long as it keeps failing, so the
+object is free for a cancel the moment a call ends and a pickup on Restate never loses its timer; the first attempt the backend answers settles a row past its deadline. The
 object's state shows `missed` (failed attempts in a row) and `due_at` meanwhile, and each miss logs an
 error. The backend waits on a schedule only so long; if the answer
 doesn't come, it settles the pickup in the database itself (the row if the write got in, otherwise a

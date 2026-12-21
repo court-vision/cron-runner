@@ -11,12 +11,11 @@
 // fire asks the backend to make one attempt. A row that is still pending after
 // it (ESPN busy, a waiver period, the day before's first tip not reached) answers
 // when it is due next, and the object sends fire to itself again for then. A row
-// that ended clears the object. An attempt the backend can't answer (down, or
-// refusing the call) is retried for a couple of minutes, then timed again for
-// later, five minutes out and doubling to an hour, as long as it keeps failing:
-// a pickup on Restate has no other clock, so its timer is never dropped while
-// the row may still be pending. The backend settles a row past its deadline at
-// the first attempt it answers.
+// that ended clears the object. An attempt the backend doesn't answer (down, or
+// refusing the call) is timed again for later, 30 seconds out and doubling to an
+// hour, as long as it keeps failing: a pickup on Restate has no other clock, so
+// its timer is never dropped while the row may still be pending. The backend
+// settles a row past its deadline at the first attempt it answers.
 //
 // cancel is a command too: the backend's cancel route marks the row, and the
 // object cancels the timer it kept, by the invocation id it saved, so nothing
@@ -24,8 +23,8 @@
 //
 // One handler runs at a time per pickup (a Virtual Object), so a cancel waits
 // for an attempt that is running and never races it. That is also why fire
-// retries only briefly in place: the wait between later tries is a delayed
-// message, so the object is free for a cancel in between.
+// makes one call and never retries it in place: every wait between tries is a
+// delayed message, so the object is free for a cancel the moment a call ends.
 //
 // Deploys: most handlers last seconds to a few minutes, but schedule's write
 // can retry for up to six hours, so an invocation can outlive a deploy. Each
@@ -55,12 +54,11 @@ const (
 	missedKey = "missed" // attempts in a row the backend didn't answer (cleared by one it answers)
 )
 
-// How fire retries an attempt the backend doesn't answer, when the Pickup leaves
-// them zero.
+// How fire times the next try after an attempt the backend didn't answer, when
+// the Pickup leaves them zero.
 const (
-	defaultAttemptFor  = 2 * time.Minute // retried in place this long ...
-	defaultRetryFirst  = 5 * time.Minute // ... then timed again this far out ...
-	defaultRetryMax    = time.Hour       // ... doubling each time up to this
+	defaultRetryFirst  = 30 * time.Second // this far out ...
+	defaultRetryMax    = time.Hour        // ... doubling each time up to this
 	retryDoublingLimit = 8
 )
 
@@ -97,20 +95,8 @@ func writeRetry() []restate.RunOption {
 type Pickup struct {
 	Backend *Backend
 
-	AttemptFor time.Duration // how long fire retries an attempt in place
-	RetryFirst time.Duration // then the next try is timed this far out
+	RetryFirst time.Duration // after a failed attempt the next try is timed this far out
 	RetryMax   time.Duration // doubling each time it fails again, up to this
-}
-
-// attemptRetry retries a failed attempt call in place, briefly: the object is
-// busy meanwhile, and a cancel waits behind it.
-func (p Pickup) attemptRetry() []restate.RunOption {
-	return []restate.RunOption{
-		restate.WithInitialRetryInterval(time.Second),
-		restate.WithMaxRetryInterval(30 * time.Second),
-		restate.WithRetryIntervalFactor(2),
-		restate.WithMaxRetryDuration(cmp.Or(p.AttemptFor, defaultAttemptFor)),
-	}
 }
 
 // retryAfter is how far out the next try is timed after missed attempts in a
@@ -172,10 +158,10 @@ func (p Pickup) Cancel(ctx restate.ObjectContext, cmd CancelPickup) (StepAnswer,
 }
 
 // Fire is the timer: make one attempt, and time the next one while the pickup
-// is pending. An attempt that fails even after its retries in place (the
-// backend down, or refusing the call: a token mismatch mid-deploy) is timed
-// again for later rather than dropped, so the pickup settles once the backend
-// answers.
+// is pending. The attempt is one call: one that fails (the backend down, or
+// refusing the call: a token mismatch mid-deploy) is timed again for later
+// rather than retried in place or dropped, so the object is free for a cancel
+// meanwhile and the pickup settles once the backend answers.
 func (p Pickup) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, error) {
 	held, err := restate.Get[string](ctx, timerKey)
 	if err != nil {
@@ -189,12 +175,12 @@ func (p Pickup) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, e
 	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
 		got, err := p.Backend.AttemptPickup(rc, id)
 		if err != nil {
-			// Every failure is retried here, a refusal too: the object times
-			// the next try itself once these run out.
+			// A refusal is treated like any failure (a plain error, code 500
+			// once the one try is spent): the object times the next try itself.
 			return StepAnswer{}, errors.New(err.Error())
 		}
 		return got, nil
-	}, append(p.attemptRetry(), restate.WithName("attempt"))...)
+	}, restate.WithMaxRetryAttempts(1), restate.WithName("attempt"))
 	if err != nil {
 		if cancelled(err) {
 			return restate.Void{}, err // an operator cancelled this fire in Restate's UI: leave it stopped
@@ -228,7 +214,7 @@ func (p Pickup) missed(ctx restate.ObjectContext, cause error) error {
 
 // cancelled says whether err is Restate cancelling the running invocation
 // (code 409). The attempt's own failures never carry that code: they reach the
-// object as plain errors, and running out of retries ends them with code 500.
+// object as plain errors, and its one try spent ends them with code 500.
 func cancelled(err error) bool {
 	te := restate.AsTerminalError(err)
 	return te != nil && te.Code() == 409
