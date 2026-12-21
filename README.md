@@ -51,6 +51,7 @@ cron-runner/
 ├── Dockerfile.wire
 ├── Dockerfile.flows
 ├── Dockerfile.restate         # Restate's server: the pinned image and its settings (a fourth Railway service)
+├── restate-entrypoint.sh      # Restate's startup: its request identity key (cmd/restate-keygen), then the server
 ├── .env.example               # Local defaults; copy to .env
 ├── go.mod
 └── go.sum
@@ -395,7 +396,19 @@ lists it, the process exits with an error and Railway starts it again.
 | `PIPELINE_API_TOKEN` | required | The bearer the step routes take (a reference to the api's). |
 | `RESTATE_ADMIN_URL` | — | Restate's admin API (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:9070`). Unset: no registration. |
 | `FLOWS_SELF_URL` | `http://$RAILWAY_PRIVATE_DOMAIN:$PORT` | This service, as Restate reaches it. |
+| `RESTATE_IDENTITY_KEYS` | — | Restate's request identity public key (`publickeyv1_...`; comma-separated while a key rotates). Set, only requests Restate signed are served (anything else gets a 401 before a handler runs; `/health` stays open). Unset, any caller is served, with a warning at startup. |
 | `PORT` | `9080` | |
+
+Restate signs what it sends with an ed25519 key that its image makes on the first boot, on its volume
+(`/restate-data/identity/request-identity.pem`, by `cmd/restate-keygen` from `restate-entrypoint.sh`), so the
+private key never leaves Restate's container. Restate logs the public half at startup (`Loaded request
+identity key`, `kid: publickeyv1_...`): that goes in flows' `RESTATE_IDENTITY_KEYS`. A new volume makes a new
+key, and flows refuses Restate until its kid is set. To rotate: delete the file, restart Restate, and set
+the new kid on flows beside the old one; then drop the old one.
+
+Deploys: an invocation can outlive a deploy (the write retries for up to six hours), and Restate retries it
+at the same address, so it replays its journal on the new build. A change to the order, names or inputs of
+a handler's steps is a new handler under a new name, with the old one kept until nothing in flight uses it.
 
 Railway: `restate` from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.restate`, a volume at
 `/restate-data`, `PORT=9070` (so Railway's health check reads the admin API's `/health`), no public

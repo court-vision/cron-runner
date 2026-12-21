@@ -38,8 +38,14 @@ func main() {
 		// The SDK's own lines (each invocation handled, retried, ended) as JSON too; replays stay quiet.
 		endpoint = endpoint.WithLogger(slog.NewJSONHandler(os.Stdout, nil), true)
 	}
-	// Requests are not signed: Restate reaches this service only over Railway's
-	// private network, and the service has no public domain.
+	// Restate signs each request it sends (request identity); with its public
+	// key set, a request anyone else sends on the private network is refused
+	// (401) before any handler runs. Only Railway's health check is served unsigned.
+	if len(cfg.IdentityKeys) > 0 {
+		endpoint = endpoint.WithIdentityV1(cfg.IdentityKeys...)
+	} else {
+		log.Warn().Msg("RESTATE_IDENTITY_KEYS unset: requests are served without checking they come from Restate")
+	}
 	handler, err := endpoint.Handler()
 	if err != nil {
 		log.Fatal().Err(err).Msg("flows handler")
@@ -84,7 +90,7 @@ func main() {
 		log.Error().Msg("restate never listed this build: exiting so it starts again")
 		code = 1
 	}
-	// A handler in flight finishes (they last seconds); Restate retries any that doesn't, on the next build.
+	// A handler in flight gets 30 s to finish; Restate retries any that doesn't, on the next build (see internal/flows).
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdown); err != nil {

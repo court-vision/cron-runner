@@ -30,3 +30,16 @@ func TestConfigNeedsTheBackendAndReadableURLs(t *testing.T) {
 		t.Fatal("a URL without a scheme accepted")
 	}
 }
+
+func TestConfigIdentityKeys(t *testing.T) {
+	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t"}
+	cfg, _ := LoadConfig(env(base))
+	if cfg.IdentityKeys != nil {
+		t.Fatalf("no keys set: %v", cfg.IdentityKeys)
+	}
+	base["RESTATE_IDENTITY_KEYS"] = " publickeyv1_a, ,publickeyv1_b "
+	cfg, _ = LoadConfig(env(base))
+	if len(cfg.IdentityKeys) != 2 || cfg.IdentityKeys[0] != "publickeyv1_a" || cfg.IdentityKeys[1] != "publickeyv1_b" {
+		t.Fatalf("keys = %q", cfg.IdentityKeys)
+	}
+}

@@ -49,3 +49,4 @@ jobs:
           docker build -q -f Dockerfile -t cron-runner .
           docker build -q -f Dockerfile.wire -t live-wire .
           docker build -q -f Dockerfile.flows -t flows .
+          docker build -q -f Dockerfile.restate -t restate .

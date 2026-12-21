@@ -9,7 +9,11 @@ package flows
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mr-tron/base58"
 	"github.com/restatedev/sdk-go/server"
 	"github.com/rs/zerolog"
 )
@@ -45,11 +50,13 @@ func TestPickupEndToEnd(t *testing.T) {
 	defer backend.Close()
 
 	base := t.TempDir()
+	keyFile, identity := identityKey(t, base) // Restate signs with it, as in production
 	logFile, _ := os.Create(filepath.Join(base, "restate.log"))
 	cmd := exec.CommandContext(ctx, bin, "--no-logo")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + base, "RESTATE_BASE_DIR=" + base,
 		"RESTATE_NODE_NAME=test", "RESTATE_BIND_IP=127.0.0.1", "RESTATE_DEFAULT_NUM_PARTITIONS=2",
-		"RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE=128 MiB", "RESTATE_DISABLE_TELEMETRY=true"}
+		"RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE=128 MiB", "RESTATE_DISABLE_TELEMETRY=true",
+		"RESTATE_WORKER__INVOKER__REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE=" + keyFile}
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -65,7 +72,7 @@ func TestPickupEndToEnd(t *testing.T) {
 
 	pickup := Pickup{Backend: NewBackend(backend.URL, "test-token"),
 		AttemptFor: time.Second, RetryFirst: 2 * time.Second, RetryMax: 4 * time.Second}
-	handler, err := server.NewRestate().Bind(pickup.Definition()).Handler()
+	handler, err := server.NewRestate().Bind(pickup.Definition()).WithIdentityV1(identity).Handler()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,6 +189,19 @@ func TestPickupEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("a call that doesn't come from Restate is refused", func(t *testing.T) {
+		id := newID()
+		raw, _ := json.Marshal(scheduleCmd(8, time.Minute))
+		resp, err := http.Post("http://"+flowsAddr+"/invoke/Pickup/"+id+"/schedule", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized || len(fake.callsFor(id)) != 0 {
+			t.Fatalf("status %d, calls %v", resp.StatusCode, fake.callsFor(id))
+		}
+	})
+
 	t.Run("fire is not reachable from outside", func(t *testing.T) {
 		id := newID()
 		resp, err := http.Post(ingress+"/Pickup/"+id+"/fire", "application/json", nil)
@@ -193,6 +213,26 @@ func TestPickupEndToEnd(t *testing.T) {
 			t.Fatalf("status %d, calls %v", resp.StatusCode, fake.callsFor(id))
 		}
 	})
+}
+
+// identityKey writes a fresh ed25519 private key for Restate's request identity
+// under dir, and answers its file and the public key flows checks
+// (publickeyv1_ and the key's base58), as Restate logs it at startup.
+func identityKey(t *testing.T, dir string) (string, string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "identity.pem")
+	if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file, "publickeyv1_" + base58.Encode(pub)
 }
 
 func call(t *testing.T, id, handler string, body any, key string) StepAnswer {

@@ -25,9 +25,16 @@
 // One handler runs at a time per pickup (a Virtual Object), so a cancel waits
 // for an attempt that is running and never races it. That is also why fire
 // retries only briefly in place: the wait between later tries is a delayed
-// message, so the object is free for a cancel in between. Handlers last seconds
-// to a few minutes and all longer waiting is a delayed message, so a deploy of
-// this service only ever runs whole handlers.
+// message, so the object is free for a cancel in between.
+//
+// Deploys: most handlers last seconds to a few minutes, but schedule's write
+// can retry for up to six hours, so an invocation can outlive a deploy. Each
+// build registers again at the same address (force), and Restate retries an
+// invocation at its deployment's address, so an unfinished one replays its
+// journal on the new build. Hence the rule: a change to the order, names or
+// inputs of a handler's steps (its Runs, sends, state calls) is a new handler
+// under a new name (fire_v2), with the old one kept until nothing in flight
+// uses it. Adding a field to a message or to state is fine (see models.go).
 package flows
 
 import (
