@@ -15,7 +15,7 @@ type fakeBackend struct {
 	mu      sync.Mutex
 	token   string
 	rows    map[string]*fakeRow
-	scripts map[string][]string // per pickup: "defer:<seconds>" or "settle:<status>", in turn
+	scripts map[string][]string // per pickup: "defer:<seconds>", "settle:<status>" or "refuse:<http code>", in turn
 	calls   []string            // "<route> <id>"
 }
 
@@ -98,15 +98,20 @@ func (f *fakeBackend) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	f.mu.Lock()
 	f.calls = append(f.calls, route+" "+id)
 	var a StepAnswer
+	refused := 0
 	switch route {
 	case "write":
 		a = f.write(id, body)
 	case "cancel":
 		a = f.cancel(id, body)
 	case "attempt":
-		a = f.attempt(id)
+		a, refused = f.attempt(id)
 	}
 	f.mu.Unlock()
+	if refused != 0 {
+		http.Error(w, `{"message":"refused"}`, refused)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "message": route, "data": a})
 }
@@ -139,29 +144,36 @@ func (f *fakeBackend) cancel(id string, body map[string]any) StepAnswer {
 	return answerOf("cancelled", r, nil)
 }
 
-func (f *fakeBackend) attempt(id string) StepAnswer {
+// attempt answers as the backend's route does, or refuses the call with the
+// HTTP code a "refuse:<code>" step names (the row untouched; the step is used up
+// only when the row was due, like the others).
+func (f *fakeBackend) attempt(id string) (StepAnswer, int) {
 	r := f.rows[id]
 	if r == nil {
-		return answerOf("not_found", nil, nil)
+		return answerOf("not_found", nil, nil), 0
 	}
 	if r.Status != "pending" {
-		return answerOf("settled", r, nil)
+		return answerOf("settled", r, nil), 0
 	}
 	if r.due().After(time.Now().Add(50 * time.Millisecond)) {
-		return answerOf("waiting", r, nil)
+		return answerOf("waiting", r, nil), 0
 	}
-	r.Attempts++
 	step := "settle:executed"
 	if s := f.scripts[id]; len(s) > 0 {
 		step, f.scripts[id] = s[0], s[1:]
 	}
 	kind, value, _ := strings.Cut(step, ":")
-	if kind == "defer" {
+	switch kind {
+	case "refuse":
+		code, _ := strconv.Atoi(value)
+		return StepAnswer{}, code
+	case "defer":
 		secs, _ := strconv.ParseFloat(value, 64)
 		next := time.Now().Add(time.Duration(secs * float64(time.Second)))
 		r.NextAttempt = &next
-	} else {
+	default:
 		r.Status, r.NextAttempt = value, nil
 	}
-	return answerOf("attempted", r, nil)
+	r.Attempts++
+	return answerOf("attempted", r, nil), 0
 }

@@ -11,19 +11,28 @@
 // fire asks the backend to make one attempt. A row that is still pending after
 // it (ESPN busy, a waiver period, the day before's first tip not reached) answers
 // when it is due next, and the object sends fire to itself again for then. A row
-// that ended clears the object.
+// that ended clears the object. An attempt the backend can't answer (down, or
+// refusing the call) is retried for a couple of minutes, then timed again for
+// later, five minutes out and doubling to an hour, as long as it keeps failing:
+// a pickup on Restate has no other clock, so its timer is never dropped while
+// the row may still be pending. The backend settles a row past its deadline at
+// the first attempt it answers.
 //
 // cancel is a command too: the backend's cancel route marks the row, and the
 // object cancels the timer it kept, by the invocation id it saved, so nothing
 // fires for a cancelled pickup.
 //
 // One handler runs at a time per pickup (a Virtual Object), so a cancel waits
-// for an attempt that is running and never races it. Handlers last seconds and
-// all waiting is a delayed message, so a deploy of this service only ever runs
-// whole handlers.
+// for an attempt that is running and never races it. That is also why fire
+// retries only briefly in place: the wait between later tries is a delayed
+// message, so the object is free for a cancel in between. Handlers last seconds
+// to a few minutes and all longer waiting is a delayed message, so a deploy of
+// this service only ever runs whole handlers.
 package flows
 
 import (
+	"cmp"
+	"errors"
 	"time"
 
 	restate "github.com/restatedev/sdk-go"
@@ -34,8 +43,18 @@ const PickupName = "Pickup"
 
 // State keys.
 const (
-	timerKey = "timer"  // the invocation id of the pending fire
-	dueKey   = "due_at" // when it fires, for anyone reading the object's state in the UI
+	timerKey  = "timer"  // the invocation id of the pending fire
+	dueKey    = "due_at" // when it fires, for anyone reading the object's state in the UI
+	missedKey = "missed" // attempts in a row the backend didn't answer (cleared by one it answers)
+)
+
+// How fire retries an attempt the backend doesn't answer, when the Pickup leaves
+// them zero.
+const (
+	defaultAttemptFor  = 2 * time.Minute // retried in place this long ...
+	defaultRetryFirst  = 5 * time.Minute // ... then timed again this far out ...
+	defaultRetryMax    = time.Hour       // ... doubling each time up to this
+	retryDoublingLimit = 8
 )
 
 // A person waits on a cancel: three tries, then the error goes back to the desk.
@@ -49,14 +68,15 @@ func commandRetry() []restate.RunOption {
 	}
 }
 
-// The write and the attempts don't give up on a person's clock: retry with
-// backoff up to a minute apart, for six hours (by then the pickup's day has
-// nearly always passed; a failed invocation shows in Restate's UI). A write that
-// got in is always timed this way, however its answers went; the desk waits only
-// so long (the backend's RESTATE_TIMEOUT_SECONDS) and then settles the pickup in
-// the database itself, so a write that lands after that finds a cancelled row
-// and times nothing.
-func backgroundRetry() []restate.RunOption {
+// The write doesn't give up on a person's clock: retry with backoff up to a
+// minute apart, for six hours (by then the pickup's day has nearly always
+// passed; a failed invocation shows in Restate's UI). A write that got in is
+// always timed this way, however its answers went; the desk waits only so long
+// (the backend's RESTATE_TIMEOUT_SECONDS) and then settles the pickup in the
+// database itself, so a write that lands after that finds a cancelled row and
+// times nothing. Nothing else waits on a pickup whose write hasn't got in: a
+// cancel from the desk finds the settled row in the database, not here.
+func writeRetry() []restate.RunOption {
 	return []restate.RunOption{
 		restate.WithInitialRetryInterval(time.Second),
 		restate.WithMaxRetryInterval(time.Minute),
@@ -65,9 +85,32 @@ func backgroundRetry() []restate.RunOption {
 	}
 }
 
-// Pickup is the object's handlers, over the backend's step routes.
+// Pickup is the object's handlers, over the backend's step routes. The retry
+// fields are for tests; zero means the defaults above.
 type Pickup struct {
 	Backend *Backend
+
+	AttemptFor time.Duration // how long fire retries an attempt in place
+	RetryFirst time.Duration // then the next try is timed this far out
+	RetryMax   time.Duration // doubling each time it fails again, up to this
+}
+
+// attemptRetry retries a failed attempt call in place, briefly: the object is
+// busy meanwhile, and a cancel waits behind it.
+func (p Pickup) attemptRetry() []restate.RunOption {
+	return []restate.RunOption{
+		restate.WithInitialRetryInterval(time.Second),
+		restate.WithMaxRetryInterval(30 * time.Second),
+		restate.WithRetryIntervalFactor(2),
+		restate.WithMaxRetryDuration(cmp.Or(p.AttemptFor, defaultAttemptFor)),
+	}
+}
+
+// retryAfter is how far out the next try is timed after missed attempts in a
+// row that the backend didn't answer.
+func (p Pickup) retryAfter(missed int) time.Duration {
+	first, most := cmp.Or(p.RetryFirst, defaultRetryFirst), cmp.Or(p.RetryMax, defaultRetryMax)
+	return min(first<<min(missed, retryDoublingLimit), most)
 }
 
 // Definition is what the flows service serves: schedule, cancel and the
@@ -90,7 +133,7 @@ func (p Pickup) Schedule(ctx restate.ObjectContext, cmd SchedulePickup) (StepAns
 	id := restate.Key(ctx)
 	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
 		return p.Backend.WritePickup(rc, id, cmd)
-	}, append(backgroundRetry(), restate.WithName("write"))...)
+	}, append(writeRetry(), restate.WithName("write"))...)
 	if err != nil {
 		return StepAnswer{}, err
 	}
@@ -122,7 +165,10 @@ func (p Pickup) Cancel(ctx restate.ObjectContext, cmd CancelPickup) (StepAnswer,
 }
 
 // Fire is the timer: make one attempt, and time the next one while the pickup
-// is pending.
+// is pending. An attempt that fails even after its retries in place (the
+// backend down, or refusing the call: a token mismatch mid-deploy) is timed
+// again for later rather than dropped, so the pickup settles once the backend
+// answers.
 func (p Pickup) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, error) {
 	held, err := restate.Get[string](ctx, timerKey)
 	if err != nil {
@@ -134,12 +180,51 @@ func (p Pickup) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, e
 	restate.Clear(ctx, timerKey)
 	id := restate.Key(ctx)
 	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
-		return p.Backend.AttemptPickup(rc, id)
-	}, append(backgroundRetry(), restate.WithName("attempt"))...)
+		got, err := p.Backend.AttemptPickup(rc, id)
+		if err != nil {
+			// Every failure is retried here, a refusal too: the object times
+			// the next try itself once these run out.
+			return StepAnswer{}, errors.New(err.Error())
+		}
+		return got, nil
+	}, append(p.attemptRetry(), restate.WithName("attempt"))...)
 	if err != nil {
-		return restate.Void{}, err
+		if cancelled(err) {
+			return restate.Void{}, err // an operator cancelled this fire in Restate's UI: leave it stopped
+		}
+		return restate.Void{}, p.missed(ctx, err)
 	}
+	restate.Clear(ctx, missedKey)
 	return restate.Void{}, arm(ctx, answer.DueAt)
+}
+
+// missed times the next try after an attempt the backend didn't answer, further
+// out each time in a row.
+func (p Pickup) missed(ctx restate.ObjectContext, cause error) error {
+	n, err := restate.Get[int](ctx, missedKey)
+	if err != nil {
+		return err
+	}
+	wait := p.retryAfter(n)
+	// Journaled, so a replay times the same try and stores the same due_at.
+	at, err := restate.Run(ctx, func(restate.RunContext) (time.Time, error) {
+		return time.Now().Add(wait), nil
+	}, restate.WithName("retry_at"))
+	if err != nil {
+		return err
+	}
+	restate.Set(ctx, missedKey, n+1)
+	ctx.Log().Error("pickup attempt failed; trying again later",
+		"pickup", restate.Key(ctx), "missed", n+1, "retry_at", at.UTC().Format(time.RFC3339), "error", cause.Error())
+	return arm(ctx, &at)
+}
+
+// cancelled says whether err is Restate cancelling the running invocation
+// (code 409). The attempt's own failures never carry that code: they reach the
+// object as plain errors, and running out of retries ends them with code 500.
+func cancelled(err error) bool {
+	te := restate.AsTerminalError(err)
+	return te != nil && te.Code() == 409
 }
 
 // arm cancels the timer the object holds, if any, then sends fire to itself for

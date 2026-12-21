@@ -63,7 +63,8 @@ func TestPickupEndToEnd(t *testing.T) {
 		}
 	}()
 
-	pickup := Pickup{Backend: NewBackend(backend.URL, "test-token")}
+	pickup := Pickup{Backend: NewBackend(backend.URL, "test-token"),
+		AttemptFor: time.Second, RetryFirst: 2 * time.Second, RetryMax: 4 * time.Second}
 	handler, err := server.NewRestate().Bind(pickup.Definition()).Handler()
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +147,39 @@ func TestPickupEndToEnd(t *testing.T) {
 			t.Fatalf("one=%+v two=%+v calls=%v", one, two, fake.callsFor(id))
 		}
 		call(t, id, "cancel", CancelPickup{TeamID: 5}, "")
+	})
+
+	t.Run("an attempt the backend refuses is tried again later", func(t *testing.T) {
+		id := newID()
+		fake.script(id, "refuse:401", "refuse:401", "refuse:401", "refuse:401", "settle:executed")
+		call(t, id, "schedule", scheduleCmd(6, time.Second), "")
+		waitUntil(t, "a missed attempt timed again", func() bool { return objectState(t, id)["missed"] != "" })
+		waitUntil(t, "the pickup made", func() bool { return fake.status(id) == "executed" })
+		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
+	})
+
+	t.Run("a cancel gets in between tries the backend refused", func(t *testing.T) {
+		id := newID()
+		refusals := make([]string, 100)
+		for i := range refusals {
+			refusals[i] = "refuse:503"
+		}
+		fake.script(id, refusals...)
+		call(t, id, "schedule", scheduleCmd(7, time.Second), "")
+		waitUntil(t, "a missed attempt timed again", func() bool { return objectState(t, id)["missed"] != "" })
+		start := time.Now()
+		if a := call(t, id, "cancel", CancelPickup{TeamID: 7}, ""); a.Outcome != Cancelled {
+			t.Fatalf("cancel = %+v", a)
+		}
+		if waited := time.Since(start); waited > 5*time.Second {
+			t.Fatalf("the cancel waited %s behind the retries", waited)
+		}
+		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
+		tried := len(fake.callsFor(id))
+		time.Sleep(5 * time.Second) // past the next try: nothing fires
+		if got := fake.callsFor(id); len(got) != tried || got[len(got)-1] != "cancel" {
+			t.Fatalf("calls after the cancel: %v", got)
+		}
 	})
 
 	t.Run("fire is not reachable from outside", func(t *testing.T) {
