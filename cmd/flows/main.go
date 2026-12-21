@@ -46,15 +46,23 @@ func main() {
 	}
 	srv := flows.HTTPServer("[::]:"+cfg.Port, handler)
 
-	go flows.Register{
-		AdminURL: cfg.AdminURL,
-		SelfURL:  cfg.SelfURL,
-		Want:     map[string][]string{flows.PickupName: {"schedule", "cancel", "fire"}},
-		Log:      log,
-		First:    2 * time.Second,
-		Every:    5 * time.Second,
-		Attempts: 36, // three minutes
-	}.Run(ctx)
+	// Registration is a startup step. A build Restate never listed can't serve
+	// anything, so when it runs out of tries the process exits with an error and
+	// Railway starts it again (its restart policy), rather than looking healthy.
+	unregistered := make(chan struct{})
+	go func() {
+		if !(flows.Register{
+			AdminURL: cfg.AdminURL,
+			SelfURL:  cfg.SelfURL,
+			Want:     map[string][]string{flows.PickupName: {"schedule", "cancel", "fire"}},
+			Log:      log,
+			First:    2 * time.Second,
+			Every:    5 * time.Second,
+			Attempts: 36, // three minutes
+		}.Run(ctx)) && ctx.Err() == nil {
+			close(unregistered)
+		}
+	}()
 
 	go func() {
 		log.Info().Str("port", cfg.Port).Str("backend", cfg.BackendURL).Str("self", cfg.SelfURL).Msg("flows starting")
@@ -63,8 +71,14 @@ func main() {
 		}
 	}()
 
-	<-ctx.Done()
-	log.Info().Msg("shutdown signal received")
+	code := 0
+	select {
+	case <-ctx.Done():
+		log.Info().Msg("shutdown signal received")
+	case <-unregistered:
+		log.Error().Msg("restate never listed this build: exiting so it starts again")
+		code = 1
+	}
 	// A handler in flight finishes (they last seconds); Restate retries any that doesn't, on the next build.
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -72,4 +86,8 @@ func main() {
 		log.Error().Err(err).Msg("flows shutdown")
 	}
 	log.Info().Msg("flows stopped")
+	if code != 0 {
+		cancel()
+		os.Exit(code)
+	}
 }

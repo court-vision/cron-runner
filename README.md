@@ -372,13 +372,17 @@ The Pickup object (`internal/flows/pickup.go`) has three handlers: `schedule` an
 commands the backend sends through Restate's ingress, and `fire`, its private timer. One handler
 runs at a time per pickup, so a cancel waits for a running attempt. The steps are the backend's
 routes (`/v1/internal/flows/...`, pipeline token): every business outcome is a 200 answer, so
-Restate retries a step only when the call itself failed (three tries for a command a person waits
-on, backoff up to six hours for an attempt). The rows the object times say `timed_by = 'restate'`
+Restate retries a step only when the call itself failed (three tries for a cancel, backoff up to six
+hours for the write and the attempts). The backend waits on a schedule only so long; if the answer
+doesn't come, it settles the pickup in the database itself (the row if the write got in, otherwise a
+cancelled row under its id that a late write finds and leaves untimed), so the desk and the object
+always agree. The rows the object times say `timed_by = 'restate'`
 (backend migration 0077): they record no due event, and cron-runner's pickup runs never claim them.
 
 The flows service holds nothing between calls and polls nothing. At startup it registers itself
 with Restate's admin API (once; retried for three minutes until Restate lists this build's
-handlers, since during a deploy the address can still reach the old container).
+handlers, since during a deploy the address can still reach the old container). If Restate never
+lists it, the process exits with an error and Railway starts it again.
 
 | Variable (flows) | Default | |
 |---|---|---|
@@ -393,8 +397,8 @@ Railway: `restate` from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.resta
 domain (its UI is the admin port, 9070, reached over the private network). The node advertises
 127.0.0.1 (in the Dockerfile): on a first boot it provisions the cluster through its own address,
 and the private domain resolves only once a deployment is up. If the flows service starts while
-Restate is down for more than its three minutes of registering, redeploy flows once Restate is up
-(a registration is kept on Restate's volume, so this is only a first-boot or lost-volume matter). `flows` with
+Restate is down, it exits after its three minutes of registering and Railway restarts it (a
+registration is kept on Restate's volume, so this is only a first-boot or lost-volume matter). `flows` with
 `RAILWAY_DOCKERFILE_PATH=Dockerfile.flows`, the variables above, health check `/health`, no public
 domain. The backend's `RESTATE_INGRESS_URL` (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:8080`)
 turns the pilot on; removing it turns it off for new pickups (pending ones go back to the events

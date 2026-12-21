@@ -38,7 +38,9 @@ const (
 	dueKey   = "due_at" // when it fires, for anyone reading the object's state in the UI
 )
 
-// A person waits on a command: three tries, then the error goes back to the desk.
+// A person waits on a cancel: three tries, then the error goes back to the desk.
+// A cancel that got in but lost its answer is still safe: the timer it didn't
+// drop fires, finds the row cancelled, and ends.
 func commandRetry() []restate.RunOption {
 	return []restate.RunOption{
 		restate.WithMaxRetryAttempts(3),
@@ -47,9 +49,13 @@ func commandRetry() []restate.RunOption {
 	}
 }
 
-// Nobody waits on an attempt: retry with backoff up to a minute apart, and give
-// up after six hours (by then the pickup's day has nearly always passed; the row
-// stays pending, and the failed invocation shows in Restate's UI).
+// The write and the attempts don't give up on a person's clock: retry with
+// backoff up to a minute apart, for six hours (by then the pickup's day has
+// nearly always passed; a failed invocation shows in Restate's UI). A write that
+// got in is always timed this way, however its answers went; the desk waits only
+// so long (the backend's RESTATE_TIMEOUT_SECONDS) and then settles the pickup in
+// the database itself, so a write that lands after that finds a cancelled row
+// and times nothing.
 func backgroundRetry() []restate.RunOption {
 	return []restate.RunOption{
 		restate.WithInitialRetryInterval(time.Second),
@@ -77,13 +83,14 @@ func (p Pickup) Definition() restate.ServiceDefinition {
 }
 
 // Schedule stores the pickup and times its first attempt. It answers the stored
-// row (outcome stored), or duplicate when that player already has a pending
-// pickup on the team (nothing is stored, nothing is timed).
+// row (outcome stored; a row that isn't pending, as the backend's settled one, is
+// not timed), duplicate when that player already has a pending pickup on the
+// team, or conflict when the id is another pickup's (nothing stored or timed).
 func (p Pickup) Schedule(ctx restate.ObjectContext, cmd SchedulePickup) (StepAnswer, error) {
 	id := restate.Key(ctx)
 	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
 		return p.Backend.WritePickup(rc, id, cmd)
-	}, append(commandRetry(), restate.WithName("write"))...)
+	}, append(backgroundRetry(), restate.WithName("write"))...)
 	if err != nil {
 		return StepAnswer{}, err
 	}
