@@ -13,9 +13,15 @@ COPY internal/ ./internal/
 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o flows ./cmd/flows
 
+# CA certificates, as the main Dockerfile has them (the backend is reached over
+# plain HTTP on the private network, but an https BACKEND_INTERNAL_URL would work).
+FROM alpine:latest AS certs
+RUN apk --no-cache add ca-certificates
+
 FROM scratch
 
 COPY --from=builder /app/flows /flows
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
 # Railway injects PORT; 9080 otherwise. Restate calls it over HTTP/2 (h2c) on the
 # private network; GET /health answers over HTTP/1.1 too.

@@ -156,14 +156,12 @@ func arm(ctx restate.ObjectContext, dueAt *time.Time) error {
 		restate.ClearAll(ctx)
 		return nil
 	}
-	// The delay is measured from a journaled now, so a replay sends the same message.
-	now, err := restate.Run(ctx, func(restate.RunContext) (time.Time, error) {
-		return time.Now().UTC(), nil
-	}, restate.WithName("now"))
-	if err != nil {
-		return err
-	}
-	delay := max(dueAt.Sub(now), 0)
+	// The SDK stamps a delayed send with the wall clock plus the delay when it
+	// records the send (a replay of a recorded send keeps the first stamp), so the
+	// delay is measured from the wall clock here too: the timer is due at dueAt
+	// even when the handler resumes long after it started. One that is already
+	// due is sent at once.
+	delay := max(time.Until(*dueAt), 0)
 	fire := restate.ObjectSend(ctx, PickupName, restate.Key(ctx), "fire").Send(restate.Void{}, restate.WithDelay(delay))
 	restate.Set(ctx, timerKey, fire.GetInvocationId())
 	restate.Set(ctx, dueKey, dueAt.UTC().Format(time.RFC3339))

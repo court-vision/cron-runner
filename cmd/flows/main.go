@@ -46,23 +46,28 @@ func main() {
 	}
 	srv := flows.HTTPServer("[::]:"+cfg.Port, handler)
 
-	// Registration is a startup step. A build Restate never listed can't serve
-	// anything, so when it runs out of tries the process exits with an error and
-	// Railway starts it again (its restart policy), rather than looking healthy.
+	// Registration is a startup step, three minutes at most. A build Restate
+	// never listed can't serve anything, so when it runs out the process exits
+	// with an error and Railway starts it again (its restart policy), rather than
+	// looking healthy. With no admin address there is nothing to register with.
 	unregistered := make(chan struct{})
-	go func() {
-		if !(flows.Register{
-			AdminURL: cfg.AdminURL,
-			SelfURL:  cfg.SelfURL,
-			Want:     map[string][]string{flows.PickupName: {"schedule", "cancel", "fire"}},
-			Log:      log,
-			First:    2 * time.Second,
-			Every:    5 * time.Second,
-			Attempts: 36, // three minutes
-		}.Run(ctx)) && ctx.Err() == nil {
-			close(unregistered)
-		}
-	}()
+	if cfg.AdminURL != "" {
+		go func() {
+			regCtx, done := context.WithTimeout(ctx, 3*time.Minute)
+			defer done()
+			if !(flows.Register{
+				AdminURL: cfg.AdminURL,
+				SelfURL:  cfg.SelfURL,
+				Want:     map[string][]string{flows.PickupName: {"schedule", "cancel", "fire"}},
+				Log:      log,
+				First:    2 * time.Second,
+				Every:    5 * time.Second,
+				Attempts: 36,
+			}.Run(regCtx)) && ctx.Err() == nil {
+				close(unregistered)
+			}
+		}()
+	}
 
 	go func() {
 		log.Info().Str("port", cfg.Port).Str("backend", cfg.BackendURL).Str("self", cfg.SelfURL).Msg("flows starting")
