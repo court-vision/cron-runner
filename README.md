@@ -445,6 +445,15 @@ Deploys: an invocation can outlive a deploy (the write retries for up to six hou
 at the same address, so it replays its journal on the new build. A change to the order, names or inputs of
 a handler's steps is a new handler under a new name, with the old one kept until nothing in flight uses it.
 
+The messages: what a command and a step take and answer, the outcomes, and the names and routes both
+services use come from cv-core's catalog (`cv_core/catalog/catalog.yaml`; its README has the rules for a
+change). This service reads the Go side it generates, `github.com/court-vision/cv-core/go/catalog`, pinned in
+`go.mod` to a commit of cv-core's `main`:
+
+```bash
+go get github.com/court-vision/cv-core/go@<commit> && go mod tidy
+```
+
 Railway: `restate` from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.restate`, a volume at
 `/restate-data`, `PORT=9070` (so Railway's health check reads the admin API's `/health`), no public
 domain (its UI is the admin port, 9070, reached over the private network). The node advertises
