@@ -3,7 +3,6 @@ module gofer
 go 1.25.0
 
 require (
-	github.com/court-vision/cv-core/go v0.0.0-20261222021612-b8d24f5e3ed7
 	github.com/go-co-op/gocron/v2 v2.19.1
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.2
@@ -16,6 +15,7 @@ require (
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/buger/jsonparser v1.1.2 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/court-vision/lingo/go v0.0.0
 	github.com/golang-jwt/jwt/v5 v5.2.3 // indirect
 	github.com/invopop/jsonschema v0.14.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
@@ -36,3 +36,5 @@ require (
 	golang.org/x/text v0.21.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )
+
+replace github.com/court-vision/lingo/go => /home/user/lingo/go
