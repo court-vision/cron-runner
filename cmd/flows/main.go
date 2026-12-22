@@ -18,7 +18,7 @@ import (
 	"gofer/internal/flows"
 	"gofer/internal/logger"
 
-	"github.com/court-vision/cv-core/go/catalog"
+	"github.com/court-vision/typestry/go/backend"
 	"github.com/restatedev/sdk-go/server"
 )
 
@@ -66,7 +66,7 @@ func main() {
 			if !(flows.Register{
 				AdminURL: cfg.AdminURL,
 				SelfURL:  cfg.SelfURL,
-				Want:     map[string][]string{catalog.PickupObject: catalog.PickupHandlers},
+				Want:     map[string][]string{backend.PickupObject: flows.PickupHandlers},
 				Log:      log,
 				First:    2 * time.Second,
 				Every:    5 * time.Second,

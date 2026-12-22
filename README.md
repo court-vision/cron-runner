@@ -446,12 +446,13 @@ at the same address, so it replays its journal on the new build. A change to the
 a handler's steps is a new handler under a new name, with the old one kept until nothing in flight uses it.
 
 The messages: what a command and a step take and answer, the outcomes, and the names and routes both
-services use come from cv-core's catalog (`cv_core/catalog/catalog.yaml`; its README has the rules for a
-change). This service reads the Go side it generates, `github.com/court-vision/cv-core/go/catalog`, pinned in
-`go.mod` to a commit of cv-core's `main`:
+services use are the backend's contract. The backend's own models are the source; the type registry
+([court-vision/typestry](https://github.com/court-vision/typestry), whose README has the rules for a change)
+generates the Go package this service imports, `github.com/court-vision/typestry/go/backend`, pinned in
+`go.mod` to a commit:
 
 ```bash
-go get github.com/court-vision/cv-core/go@<commit> && go mod tidy
+go get github.com/court-vision/typestry/go@<commit> && go mod tidy
 ```
 
 Railway: `restate` from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.restate`, a volume at

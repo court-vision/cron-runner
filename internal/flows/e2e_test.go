@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/court-vision/cv-core/go/catalog"
+	"github.com/court-vision/typestry/go/backend"
 	"github.com/mr-tron/base58"
 	"github.com/restatedev/sdk-go/server"
 	"github.com/rs/zerolog"
@@ -48,8 +48,8 @@ func TestPickupEndToEnd(t *testing.T) {
 	defer cancel()
 
 	fake := newFakeBackend(testToken)
-	backend := httptest.NewServer(fake)
-	defer backend.Close()
+	stub := httptest.NewServer(fake)
+	defer stub.Close()
 
 	base := t.TempDir()
 	keyFile, identity := identityKey(t, base) // Restate signs with it, as in production
@@ -72,7 +72,7 @@ func TestPickupEndToEnd(t *testing.T) {
 		}
 	}()
 
-	pickup := Pickup{Backend: NewBackend(backend.URL, testToken), RetryFirst: time.Second, RetryMax: 2 * time.Second}
+	pickup := Pickup{Backend: NewBackend(stub.URL, testToken), RetryFirst: time.Second, RetryMax: 2 * time.Second}
 	handler, err := server.NewRestate().Bind(pickup.Definition()).WithIdentityV1(identity).Handler()
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func TestPickupEndToEnd(t *testing.T) {
 	go func() { _ = srv.ListenAndServe() }()
 	defer srv.Close()
 	if !(Register{AdminURL: admin, SelfURL: "http://" + flowsAddr, Log: zerolog.Nop(),
-		Want:  map[string][]string{catalog.PickupObject: catalog.PickupHandlers},
+		Want:  map[string][]string{backend.PickupObject: PickupHandlers},
 		First: 500 * time.Millisecond, Every: 500 * time.Millisecond, Attempts: 60}).Run(ctx) {
 		t.Fatal("flows never registered with Restate")
 	}
@@ -92,7 +92,7 @@ func TestPickupEndToEnd(t *testing.T) {
 		id := newID()
 		fake.script(id, "defer:1", "settle:executed")
 		a := call(t, id, "schedule", scheduleCmd(1, 2*time.Second), "schedule-"+id)
-		if a.Outcome != catalog.PickupOutcomeStored || rowOf(a).Status != "pending" {
+		if a.Outcome != backend.PickupOutcomeStored || rowOf(a).Status != "pending" {
 			t.Fatalf("schedule = %+v", a)
 		}
 		if got := fake.callsFor(id); !reflect.DeepEqual(got, []string{"write"}) {
@@ -109,7 +109,7 @@ func TestPickupEndToEnd(t *testing.T) {
 	t.Run("cancel stops the timer", func(t *testing.T) {
 		id := newID()
 		call(t, id, "schedule", scheduleCmd(2, 2*time.Second), "")
-		if a := call(t, id, "cancel", catalog.CancelPickup{TeamID: 2}, ""); a.Outcome != catalog.PickupOutcomeCancelled {
+		if a := call(t, id, "cancel", backend.CancelPickup{TeamID: 2}, ""); a.Outcome != backend.PickupOutcomeCancelled {
 			t.Fatalf("cancel = %+v", a)
 		}
 		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
@@ -123,27 +123,27 @@ func TestPickupEndToEnd(t *testing.T) {
 		id := newID()
 		call(t, id, "schedule", scheduleCmd(3, 30*time.Second), "")
 		waitUntil(t, "a timer held", func() bool { return hasTimer(t, id) })
-		if a := call(t, id, "cancel", catalog.CancelPickup{TeamID: 99}, ""); a.Outcome != catalog.PickupOutcomeNotFound {
+		if a := call(t, id, "cancel", backend.CancelPickup{TeamID: 99}, ""); a.Outcome != backend.PickupOutcomeNotFound {
 			t.Fatalf("cancel = %+v", a)
 		}
 		time.Sleep(time.Second) // give a wrongly cleared state time to show in the SQL view
 		if !hasTimer(t, id) {
 			t.Fatal("the timer went")
 		}
-		call(t, id, "cancel", catalog.CancelPickup{TeamID: 3}, "")
+		call(t, id, "cancel", backend.CancelPickup{TeamID: 3}, "")
 	})
 
 	t.Run("a duplicate is refused and not timed", func(t *testing.T) {
 		first, second := newID(), newID()
 		call(t, first, "schedule", scheduleCmd(4, 30*time.Second), "")
 		a := call(t, second, "schedule", scheduleCmd(4, 30*time.Second), "")
-		if a.Outcome != catalog.PickupOutcomeDuplicate || a.Error == nil || a.Error.ErrorCode != "SCHEDULED_PICKUP_DUPLICATE" {
+		if a.Outcome != backend.PickupOutcomeDuplicate || a.Error == nil || a.Error.ErrorCode != "SCHEDULED_PICKUP_DUPLICATE" {
 			t.Fatalf("schedule = %+v", a)
 		}
 		if s := objectState(t, second); len(s) != 0 {
 			t.Fatalf("state left: %v", s)
 		}
-		call(t, first, "cancel", catalog.CancelPickup{TeamID: 4}, "")
+		call(t, first, "cancel", backend.CancelPickup{TeamID: 4}, "")
 	})
 
 	t.Run("the same command sent twice runs once", func(t *testing.T) {
@@ -154,7 +154,7 @@ func TestPickupEndToEnd(t *testing.T) {
 		if !reflect.DeepEqual(one, two) || !reflect.DeepEqual(fake.callsFor(id), []string{"write"}) {
 			t.Fatalf("one=%+v two=%+v calls=%v", one, two, fake.callsFor(id))
 		}
-		call(t, id, "cancel", catalog.CancelPickup{TeamID: 5}, "")
+		call(t, id, "cancel", backend.CancelPickup{TeamID: 5}, "")
 	})
 
 	t.Run("an attempt the backend refuses is tried again later", func(t *testing.T) {
@@ -179,7 +179,7 @@ func TestPickupEndToEnd(t *testing.T) {
 		call(t, id, "schedule", scheduleCmd(7, time.Second), "")
 		waitUntil(t, "a missed attempt timed again", func() bool { return objectState(t, id)["missed"] != "" })
 		start := time.Now()
-		if a := call(t, id, "cancel", catalog.CancelPickup{TeamID: 7}, ""); a.Outcome != catalog.PickupOutcomeCancelled {
+		if a := call(t, id, "cancel", backend.CancelPickup{TeamID: 7}, ""); a.Outcome != backend.PickupOutcomeCancelled {
 			t.Fatalf("cancel = %+v", a)
 		}
 		if waited := time.Since(start); waited > 2*time.Second {
@@ -212,16 +212,16 @@ func TestPickupEndToEnd(t *testing.T) {
 		for _, signature := range []string{
 			"",      // none
 			"v1=00", // made up
-			SignCommand("other", catalog.PickupObject, id, "schedule", raw),       // another key
-			SignCommand(testToken, catalog.PickupObject, id+"1", "schedule", raw), // another pickup's
-			SignCommand(testToken, catalog.PickupObject, id, "cancel", raw),       // another command's
+			SignCommand("other", backend.PickupObject, id, "schedule", raw),       // another key
+			SignCommand(testToken, backend.PickupObject, id+"1", "schedule", raw), // another pickup's
+			SignCommand(testToken, backend.PickupObject, id, "cancel", raw),       // another command's
 		} {
 			if status, out := send(t, id, "schedule", raw, "", signature); status == http.StatusOK {
 				t.Fatalf("signature %q accepted: %s", signature, out)
 			}
 		}
 		other, _ := json.Marshal(scheduleCmd(10, time.Minute)) // a signature for another body
-		if status, _ := send(t, id, "schedule", raw, "", SignCommand(testToken, catalog.PickupObject, id, "schedule", other)); status == http.StatusOK {
+		if status, _ := send(t, id, "schedule", raw, "", SignCommand(testToken, backend.PickupObject, id, "schedule", other)); status == http.StatusOK {
 			t.Fatal("a signature for another body accepted")
 		}
 		if got := fake.callsFor(id); len(got) != 0 {
@@ -251,7 +251,7 @@ func TestPickupEndToEnd(t *testing.T) {
 		if got := fake.callsFor(id); !reflect.DeepEqual(got, []string{"write", "attempt"}) {
 			t.Fatalf("calls = %v", got)
 		}
-		if a := call(t, id, "cancel", catalog.CancelPickup{TeamID: 11}, ""); a.Outcome != catalog.PickupOutcomeCancelled {
+		if a := call(t, id, "cancel", backend.CancelPickup{TeamID: 11}, ""); a.Outcome != backend.PickupOutcomeCancelled {
 			t.Fatalf("cancel = %+v", a)
 		}
 		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
@@ -291,14 +291,14 @@ func identityKey(t *testing.T, dir string) (string, string) {
 }
 
 // call sends a command through Restate's ingress, signed as the backend signs it.
-func call(t *testing.T, id, handler string, body any, key string) catalog.PickupAnswer {
+func call(t *testing.T, id, handler string, body any, key string) backend.PickupAnswer {
 	t.Helper()
 	raw, _ := json.Marshal(body)
-	status, out := send(t, id, handler, raw, key, SignCommand(testToken, catalog.PickupObject, id, handler, raw))
+	status, out := send(t, id, handler, raw, key, SignCommand(testToken, backend.PickupObject, id, handler, raw))
 	if status != http.StatusOK {
 		t.Fatalf("%s %s: %d %s", handler, id, status, out)
 	}
-	var a catalog.PickupAnswer
+	var a backend.PickupAnswer
 	if err := json.Unmarshal(out, &a); err != nil {
 		t.Fatalf("%s: %s", err, out)
 	}

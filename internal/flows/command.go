@@ -7,7 +7,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/court-vision/cv-core/go/catalog"
+	"github.com/court-vision/typestry/go/backend"
 	restate "github.com/restatedev/sdk-go"
 )
 
@@ -47,7 +47,7 @@ func checkCommand(ctx restate.ObjectContext, token, handler string) error {
 			}
 		}
 	}
-	want := SignCommand(token, catalog.PickupObject, restate.Key(ctx), handler, req.Body)
+	want := SignCommand(token, backend.PickupObject, restate.Key(ctx), handler, req.Body)
 	if token == "" || got == "" || !hmac.Equal([]byte(got), []byte(want)) {
 		ctx.Log().Error("command refused: not signed by the backend", "pickup", restate.Key(ctx), "handler", handler)
 		return errUnsigned
