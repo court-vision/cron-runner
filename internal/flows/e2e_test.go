@@ -92,7 +92,7 @@ func TestPickupEndToEnd(t *testing.T) {
 		id := newID()
 		fake.script(id, "defer:1", "settle:executed")
 		a := call(t, id, "schedule", scheduleCmd(1, 2*time.Second), "schedule-"+id)
-		if a.Outcome != catalog.PickupOutcomeStored || a.Pickup["status"] != "pending" {
+		if a.Outcome != catalog.PickupOutcomeStored || rowOf(a).Status != "pending" {
 			t.Fatalf("schedule = %+v", a)
 		}
 		if got := fake.callsFor(id); !reflect.DeepEqual(got, []string{"write"}) {

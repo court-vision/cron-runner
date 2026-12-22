@@ -87,11 +87,17 @@ func (r *fakeRow) due() time.Time {
 	return r.NotBeforeAt
 }
 
+// rowOf reads the row in an answer, which flows itself never does.
+func rowOf(a catalog.PickupAnswer) fakeRow {
+	var r fakeRow
+	_ = json.Unmarshal(a.Pickup, &r)
+	return r
+}
+
 func answerOf(outcome catalog.PickupOutcome, r *fakeRow, refusal *catalog.PickupRefusal) catalog.PickupAnswer {
 	a := catalog.PickupAnswer{Outcome: outcome, Error: refusal}
 	if r != nil {
-		raw, _ := json.Marshal(r)
-		_ = json.Unmarshal(raw, &a.Pickup)
+		a.Pickup, _ = json.Marshal(r)
 		if r.Status == "pending" {
 			d := r.due()
 			a.DueAt = &d

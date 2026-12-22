@@ -28,7 +28,7 @@ func TestAStepSendsTheTokenAndReadsTheAnswer(t *testing.T) {
 	b := NewBackend(srv.URL+"/", "tok")
 
 	got, err := b.WritePickup(context.Background(), "41", scheduleCmd(21, time.Hour))
-	if err != nil || got.Outcome != catalog.PickupOutcomeStored || got.Pickup["id"] != "41" || got.DueAt == nil {
+	if err != nil || got.Outcome != catalog.PickupOutcomeStored || rowOf(got).ID != "41" || got.DueAt == nil {
 		t.Fatalf("write = %+v, %v", got, err)
 	}
 	got, err = b.CancelPickup(context.Background(), "41", catalog.CancelPickup{TeamID: 99})
