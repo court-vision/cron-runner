@@ -92,6 +92,37 @@ func Quiet(body string) bool {
 	return json.Unmarshal([]byte(body), &env) == nil && env.Data.Quiet
 }
 
+// NewPrices reads a rerun's answer from the pricing engine ({"refreshed":
+// {"outcome": ...}}): whether it published a new state, on a newly stored
+// morning or on something it read having moved. The other outcomes (nothing
+// moved, nothing to build on) and any other body are not new prices.
+func NewPrices(body string) bool {
+	var env struct {
+		Refreshed struct {
+			Outcome string `json:"outcome"`
+		} `json:"refreshed"`
+	}
+	if json.Unmarshal([]byte(body), &env) != nil {
+		return false
+	}
+	return env.Refreshed.Outcome == "morning" || env.Refreshed.Outcome == "rerun"
+}
+
+// RestUntil reads when an endpoint says it next has something to do
+// ({"data": {"rest_until": "2026-12-22T08:00:00Z"}}): zero when it says nothing
+// of it, or the body isn't that JSON.
+func RestUntil(body string) time.Time {
+	var env struct {
+		Data struct {
+			RestUntil time.Time `json:"rest_until"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(body), &env) != nil {
+		return time.Time{}
+	}
+	return env.Data.RestUntil
+}
+
 // ReportedError reads a 2xx response body in the data-platform's envelope
 // ({"status": ..., "message": ...}) and returns an error when its status is
 // "error": a pipeline that failed but answered 200. Any other body, or one that

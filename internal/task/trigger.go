@@ -71,6 +71,12 @@ func (t *TriggerTask) ReportName() string {
 }
 
 func (t *TriggerTask) Run(ctx context.Context) error {
+	_, err := t.run(ctx)
+	return err
+}
+
+// run is Run, and hands back the answer of a run that succeeded.
+func (t *TriggerTask) run(ctx context.Context) (string, error) {
 	cid := uuid.NewString()
 	log := t.Log.With().Str("correlation_id", cid).Logger()
 
@@ -80,7 +86,7 @@ func (t *TriggerTask) Run(ctx context.Context) error {
 	if len(events) > 0 {
 		b, err := EventBody(events)
 		if err != nil {
-			return fmt.Errorf("encode events: %w", err)
+			return "", fmt.Errorf("encode events: %w", err)
 		}
 		body = b
 		log = log.With().Int("events", len(events)).Int64("first_event", events[0].ID).Logger()
@@ -139,7 +145,7 @@ func (t *TriggerTask) Run(ctx context.Context) error {
 			Int("status_code", result.StatusCode).
 			Dur("duration", result.Duration).
 			Msg("trigger_failed")
-		return fmt.Errorf("trigger failed after %d attempts: %w", result.Attempts, result.Error)
+		return "", fmt.Errorf("trigger failed after %d attempts: %w", result.Attempts, result.Error)
 	}
 	log.Info().
 		Int("attempts", result.Attempts).
@@ -149,7 +155,7 @@ func (t *TriggerTask) Run(ctx context.Context) error {
 	if t.Then != nil {
 		t.Then(result.ResponseBody)
 	}
-	return nil
+	return result.ResponseBody, nil
 }
 
 // jobNameFromEndpoint extracts a short job name from the endpoint path,
