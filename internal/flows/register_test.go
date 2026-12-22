@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/court-vision/cv-core/go/catalog"
 	"github.com/rs/zerolog"
 )
 
@@ -31,7 +32,7 @@ func TestRegistrationWaitsForThisBuildsHandlers(t *testing.T) {
 	defer admin.Close()
 
 	ok := Register{AdminURL: admin.URL, SelfURL: "http://flows.railway.internal:9080",
-		Want: map[string][]string{PickupName: {"schedule", "cancel", "fire"}}, Log: zerolog.Nop(),
+		Want: map[string][]string{catalog.PickupObject: catalog.PickupHandlers}, Log: zerolog.Nop(),
 		First: time.Millisecond, Every: time.Millisecond, Attempts: 5}.Run(context.Background())
 	if !ok || asked.Load() != 3 || uri != "http://flows.railway.internal:9080" {
 		t.Fatalf("ok=%v asked=%d uri=%q", ok, asked.Load(), uri)
@@ -43,7 +44,7 @@ func TestRegistrationGivesUpAndSkipsWithoutAddresses(t *testing.T) {
 		http.Error(w, "starting", http.StatusServiceUnavailable)
 	}))
 	defer admin.Close()
-	r := Register{AdminURL: admin.URL, SelfURL: "http://x:1", Want: map[string][]string{PickupName: {"fire"}},
+	r := Register{AdminURL: admin.URL, SelfURL: "http://x:1", Want: map[string][]string{catalog.PickupObject: {catalog.PickupFireHandler}},
 		Log: zerolog.Nop(), First: time.Millisecond, Every: time.Millisecond, Attempts: 2}
 	if r.Run(context.Background()) {
 		t.Fatal("registered against a 503")

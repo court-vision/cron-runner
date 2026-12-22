@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/court-vision/cv-core/go/catalog"
 )
 
 // fakeBackend stands in for the backend's three pickup step routes: rows in
@@ -85,11 +87,17 @@ func (r *fakeRow) due() time.Time {
 	return r.NotBeforeAt
 }
 
-func answerOf(outcome string, r *fakeRow, errBody map[string]any) StepAnswer {
-	a := StepAnswer{Outcome: outcome, Error: errBody}
+// rowOf reads the row in an answer, which flows itself never does.
+func rowOf(a catalog.PickupAnswer) fakeRow {
+	var r fakeRow
+	_ = json.Unmarshal(a.Pickup, &r)
+	return r
+}
+
+func answerOf(outcome catalog.PickupOutcome, r *fakeRow, refusal *catalog.PickupRefusal) catalog.PickupAnswer {
+	a := catalog.PickupAnswer{Outcome: outcome, Error: refusal}
 	if r != nil {
-		raw, _ := json.Marshal(r)
-		_ = json.Unmarshal(raw, &a.Pickup)
+		a.Pickup, _ = json.Marshal(r)
 		if r.Status == "pending" {
 			d := r.due()
 			a.DueAt = &d
@@ -130,7 +138,7 @@ func (f *fakeBackend) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	f.mu.Lock()
 	f.calls = append(f.calls, route+" "+id)
-	var a StepAnswer
+	var a catalog.PickupAnswer
 	refused := 0
 	switch route {
 	case "write":
@@ -149,47 +157,47 @@ func (f *fakeBackend) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "message": route, "data": a})
 }
 
-func (f *fakeBackend) write(id string, body map[string]any) StepAnswer {
+func (f *fakeBackend) write(id string, body map[string]any) catalog.PickupAnswer {
 	if r := f.rows[id]; r != nil {
-		return answerOf("stored", r, nil)
+		return answerOf(catalog.PickupOutcomeStored, r, nil)
 	}
 	team, player := int(body["team_id"].(float64)), int(body["add_player_id"].(float64))
 	for _, other := range f.rows {
 		if other.TeamID == team && other.AddPlayerID == player && other.Status == "pending" {
-			return answerOf("duplicate", nil, map[string]any{"error_code": "SCHEDULED_PICKUP_DUPLICATE",
-				"message": "A pickup for that player is already scheduled"})
+			return answerOf(catalog.PickupOutcomeDuplicate, nil, &catalog.PickupRefusal{ErrorCode: "SCHEDULED_PICKUP_DUPLICATE",
+				Message: "A pickup for that player is already scheduled"})
 		}
 	}
 	at, _ := time.Parse(time.RFC3339Nano, body["not_before_at"].(string))
 	f.rows[id] = &fakeRow{ID: id, TeamID: team, AddPlayerID: player, Status: "pending", NotBeforeAt: at}
-	return answerOf("stored", f.rows[id], nil)
+	return answerOf(catalog.PickupOutcomeStored, f.rows[id], nil)
 }
 
-func (f *fakeBackend) cancel(id string, body map[string]any) StepAnswer {
+func (f *fakeBackend) cancel(id string, body map[string]any) catalog.PickupAnswer {
 	r := f.rows[id]
 	if r == nil || r.TeamID != int(body["team_id"].(float64)) {
-		return answerOf("not_found", nil, nil)
+		return answerOf(catalog.PickupOutcomeNotFound, nil, nil)
 	}
 	if r.Status != "pending" {
-		return answerOf("not_pending", r, nil)
+		return answerOf(catalog.PickupOutcomeNotPending, r, nil)
 	}
 	r.Status = "cancelled"
-	return answerOf("cancelled", r, nil)
+	return answerOf(catalog.PickupOutcomeCancelled, r, nil)
 }
 
 // attempt answers as the backend's route does, or refuses the call with the
 // HTTP code a "refuse:<code>" step names (the row untouched; the step is used up
 // only when the row was due, like the others).
-func (f *fakeBackend) attempt(id string) (StepAnswer, int) {
+func (f *fakeBackend) attempt(id string) (catalog.PickupAnswer, int) {
 	r := f.rows[id]
 	if r == nil {
-		return answerOf("not_found", nil, nil), 0
+		return answerOf(catalog.PickupOutcomeNotFound, nil, nil), 0
 	}
 	if r.Status != "pending" {
-		return answerOf("settled", r, nil), 0
+		return answerOf(catalog.PickupOutcomeSettled, r, nil), 0
 	}
 	if r.due().After(time.Now().Add(50 * time.Millisecond)) {
-		return answerOf("waiting", r, nil), 0
+		return answerOf(catalog.PickupOutcomeWaiting, r, nil), 0
 	}
 	step := "settle:executed"
 	if s := f.scripts[id]; len(s) > 0 {
@@ -199,7 +207,7 @@ func (f *fakeBackend) attempt(id string) (StepAnswer, int) {
 	switch kind {
 	case "refuse":
 		code, _ := strconv.Atoi(value)
-		return StepAnswer{}, code
+		return catalog.PickupAnswer{}, code
 	case "defer":
 		secs, _ := strconv.ParseFloat(value, 64)
 		next := time.Now().Add(time.Duration(secs * float64(time.Second)))
@@ -208,5 +216,5 @@ func (f *fakeBackend) attempt(id string) (StepAnswer, int) {
 		r.Status, r.NextAttempt = value, nil
 	}
 	r.Attempts++
-	return answerOf("attempted", r, nil), 0
+	return answerOf(catalog.PickupOutcomeAttempted, r, nil), 0
 }

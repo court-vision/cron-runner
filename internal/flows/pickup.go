@@ -38,7 +38,14 @@
 // journal on the new build. Hence the rule: a change to the order, names or
 // inputs of a handler's steps (its Runs, sends, state calls) is a new handler
 // under a new name (fire_v2), with the old one kept until nothing in flight
-// uses it. Adding a field to a message or to state is fine (see models.go).
+// uses it.
+//
+// The commands, the steps' answers and the names both services use are typed in
+// cv-core's catalog (cv_core/catalog/catalog.yaml), which generates this side's
+// structs and the backend's models. An answer goes back to the backend as the
+// struct reads it, so a field added to one arrives once go.mod pins a catalog that
+// has it. A message only gains fields that may be missing, so one an older build
+// journaled still reads.
 package flows
 
 import (
@@ -46,11 +53,9 @@ import (
 	"errors"
 	"time"
 
+	"github.com/court-vision/cv-core/go/catalog"
 	restate "github.com/restatedev/sdk-go"
 )
-
-// PickupName is the object's name in Restate (and in the backend's ingress calls).
-const PickupName = "Pickup"
 
 // State keys.
 const (
@@ -115,33 +120,33 @@ func (p Pickup) retryAfter(missed int) time.Duration {
 // Definition is what the flows service serves: schedule, cancel and the
 // private fire (only the object sends it, never the ingress).
 func (p Pickup) Definition() restate.ServiceDefinition {
-	return restate.NewObject(PickupName,
+	return restate.NewObject(catalog.PickupObject,
 		restate.WithDocumentation("A scheduled pickup, keyed by its id in usr.scheduled_pickups: stores it, "+
 			"makes it at its time, retries it, and cancels it."),
 	).
-		Handler("schedule", restate.NewObjectHandler(p.Schedule)).
-		Handler("cancel", restate.NewObjectHandler(p.Cancel)).
-		Handler("fire", restate.NewObjectHandler(p.Fire, restate.WithIngressPrivate(true)))
+		Handler(catalog.PickupScheduleHandler, restate.NewObjectHandler(p.Schedule)).
+		Handler(catalog.PickupCancelHandler, restate.NewObjectHandler(p.Cancel)).
+		Handler(catalog.PickupFireHandler, restate.NewObjectHandler(p.Fire, restate.WithIngressPrivate(true)))
 }
 
 // Schedule stores the pickup and times its first attempt. It answers the stored
 // row (outcome stored; a row that isn't pending, as the backend's settled one, is
 // not timed), duplicate when that player already has a pending pickup on the
 // team, or conflict when the id is another pickup's (nothing stored or timed).
-func (p Pickup) Schedule(ctx restate.ObjectContext, cmd SchedulePickup) (StepAnswer, error) {
-	if err := checkCommand(ctx, p.Backend.Token, "schedule"); err != nil {
-		return StepAnswer{}, err
+func (p Pickup) Schedule(ctx restate.ObjectContext, cmd catalog.SchedulePickup) (catalog.PickupAnswer, error) {
+	if err := checkCommand(ctx, p.Backend.Token, catalog.PickupScheduleHandler); err != nil {
+		return catalog.PickupAnswer{}, err
 	}
 	id := restate.Key(ctx)
-	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
+	answer, err := restate.Run(ctx, func(rc restate.RunContext) (catalog.PickupAnswer, error) {
 		return p.Backend.WritePickup(rc, id, cmd)
 	}, append(writeRetry(), restate.WithName("write"))...)
 	if err != nil {
-		return StepAnswer{}, err
+		return catalog.PickupAnswer{}, err
 	}
-	if answer.Outcome == Stored {
+	if answer.Outcome == catalog.PickupOutcomeStored {
 		if err := arm(ctx, answer.DueAt); err != nil {
-			return StepAnswer{}, err
+			return catalog.PickupAnswer{}, err
 		}
 	}
 	return answer, nil
@@ -150,20 +155,20 @@ func (p Pickup) Schedule(ctx restate.ObjectContext, cmd SchedulePickup) (StepAns
 // Cancel cancels the pickup. It answers cancelled, not_pending, in_progress (an
 // attempt's write is out with no answer yet: it can't be called back) or
 // not_found (not this team's, which leaves the object as it is).
-func (p Pickup) Cancel(ctx restate.ObjectContext, cmd CancelPickup) (StepAnswer, error) {
-	if err := checkCommand(ctx, p.Backend.Token, "cancel"); err != nil {
-		return StepAnswer{}, err
+func (p Pickup) Cancel(ctx restate.ObjectContext, cmd catalog.CancelPickup) (catalog.PickupAnswer, error) {
+	if err := checkCommand(ctx, p.Backend.Token, catalog.PickupCancelHandler); err != nil {
+		return catalog.PickupAnswer{}, err
 	}
 	id := restate.Key(ctx)
-	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
-		return p.Backend.CancelPickup(rc, id, cmd.TeamID)
+	answer, err := restate.Run(ctx, func(rc restate.RunContext) (catalog.PickupAnswer, error) {
+		return p.Backend.CancelPickup(rc, id, cmd)
 	}, append(commandRetry(), restate.WithName("cancel"))...)
 	if err != nil {
-		return StepAnswer{}, err
+		return catalog.PickupAnswer{}, err
 	}
-	if answer.Outcome == Cancelled || answer.Outcome == NotPending {
+	if answer.Outcome == catalog.PickupOutcomeCancelled || answer.Outcome == catalog.PickupOutcomeNotPending {
 		if err := arm(ctx, nil); err != nil {
-			return StepAnswer{}, err
+			return catalog.PickupAnswer{}, err
 		}
 	}
 	return answer, nil
@@ -184,12 +189,12 @@ func (p Pickup) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, e
 	}
 	restate.Clear(ctx, timerKey)
 	id := restate.Key(ctx)
-	answer, err := restate.Run(ctx, func(rc restate.RunContext) (StepAnswer, error) {
+	answer, err := restate.Run(ctx, func(rc restate.RunContext) (catalog.PickupAnswer, error) {
 		got, err := p.Backend.AttemptPickup(rc, id)
 		if err != nil {
 			// A refusal is treated like any failure (a plain error, code 500
 			// once the one try is spent): the object times the next try itself.
-			return StepAnswer{}, errors.New(err.Error())
+			return catalog.PickupAnswer{}, errors.New(err.Error())
 		}
 		return got, nil
 	}, restate.WithMaxRetryAttempts(1), restate.WithName("attempt"))
@@ -259,7 +264,8 @@ func arm(ctx restate.ObjectContext, dueAt *time.Time) error {
 	// even when the handler resumes long after it started. One that is already
 	// due is sent at once.
 	delay := max(time.Until(*dueAt), 0)
-	fire := restate.ObjectSend(ctx, PickupName, restate.Key(ctx), "fire").Send(restate.Void{}, restate.WithDelay(delay))
+	fire := restate.ObjectSend(ctx, catalog.PickupObject, restate.Key(ctx), catalog.PickupFireHandler).
+		Send(restate.Void{}, restate.WithDelay(delay))
 	restate.Set(ctx, timerKey, fire.GetInvocationId())
 	restate.Set(ctx, dueKey, dueAt.UTC().Format(time.RFC3339))
 	return nil
