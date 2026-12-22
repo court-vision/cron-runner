@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/court-vision/lingo/go/backend"
+	"github.com/court-vision/archetype/go/backend"
 )
 
 // fakeBackend stands in for the backend's three pickup step routes: rows in

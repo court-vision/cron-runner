@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/court-vision/lingo/go/backend"
+	"github.com/court-vision/archetype/go/backend"
 	restate "github.com/restatedev/sdk-go"
 )
 

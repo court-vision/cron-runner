@@ -18,7 +18,7 @@ import (
 	"gofer/internal/flows"
 	"gofer/internal/logger"
 
-	"github.com/court-vision/lingo/go/backend"
+	"github.com/court-vision/archetype/go/backend"
 	"github.com/restatedev/sdk-go/server"
 )
 

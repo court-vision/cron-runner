@@ -41,7 +41,7 @@
 // uses it.
 //
 // The commands, the steps' answers and the steps' routes are the backend's
-// contract: its own models, which the type registry (court-vision/lingo) turns
+// contract: its own models, which the type registry (court-vision/archetype) turns
 // into the Go package this imports. An answer goes back to the backend as the
 // struct reads it, so a field added to one arrives once go.mod pins a contract
 // that has it. A message only gains fields that may be missing, so one an older
@@ -54,7 +54,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/court-vision/lingo/go/backend"
+	"github.com/court-vision/archetype/go/backend"
 	restate "github.com/restatedev/sdk-go"
 )
 
