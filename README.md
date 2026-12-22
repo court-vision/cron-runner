@@ -340,6 +340,8 @@ The live wire streams live stats to the browsers that have the app open, as serv
                                          browsers ◄── GET /v1/live/stream ── live wire (holds the night's last sheet)
 ```
 
+The sheet is the data-platform's, and so are its types: they come from that service's contract in [typestry](https://github.com/court-vision/typestry), in Go here and in TypeScript in the browser. A field the data-platform adds goes out once the clock and the wire run a build that knows it.
+
 The writer's own answer is the push: the data-platform answers each live run with the night as the run left it (every game's newest score snapshot, every player's line), the clock hands that sheet to the wire after the run (`TriggerTask.Then`; the job never waits for the wire, and a newer sheet replaces one not yet sent), and the wire sends every open stream what changed. Nothing watches a table, and the wire polls nothing.
 
 A stream (`GET /v1/live/stream`, public, read only: the same data `GET /v1/live/players/today` serves) gets:
@@ -348,7 +350,7 @@ A stream (`GET /v1/live/stream`, public, read only: the same data `GET /v1/live/
 |---|---|---|
 | `snapshot` | on connect, and when the night changes (a new date, or a game or line gone) | the whole sheet: `game_date`, `written_at`, `games`, `lines` |
 | `lines` | after a run that changed something | the same shape, only the games and lines that changed (whole) |
-| `final` | a game whose status went to 3 on that run | `game_date`, `game_id` |
+| `final` | a game whose status went to 3 on that run | the same shape, only that game |
 
 plus `retry: 2000` when it opens, a `: ping` comment every 20 s, and an end after about 10 minutes (Railway closes a request at 15), after which the browser reconnects on its own and starts again from a snapshot. Only the app's pages may open one (`LIVE_WIRE_ORIGINS`); a request with no `Origin` is served. A stream that falls 16 events behind is cut, and one address holds at most 8 streams.
 
@@ -361,7 +363,7 @@ plus `retry: 2000` when it opens, a `: ping` comment every 20 s, and an end afte
 | `LIVE_WIRE_BUFFER` | `16` | Events a stream may fall behind before it is cut. |
 | `LIVE_WIRE_HEARTBEAT` / `LIVE_WIRE_STREAM_LIFE` | `20s` / `10m` | |
 
-The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival). The clock logs `live_wire_forward_failed` when a sheet does not get through.
+The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival). The clock logs `live_wire_forward_failed` when a sheet does not get through, and `live_wire_answer_unread` when an answer can't be read.
 
 Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.live-wire`, `LIVE_WIRE_TOKEN` set, a public domain; on the clock's service, `LIVE_WIRE_URL` (the wire's private URL, `http://<service>.railway.internal:<port>`) and `LIVE_WIRE_TOKEN` (a reference to the wire's). Run it locally with `LIVE_WIRE_TOKEN=dev go run ./cmd/live-wire`.
 

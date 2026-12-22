@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/court-vision/typestry/go/dataplatform"
 	"github.com/rs/zerolog"
 )
 
@@ -30,7 +31,7 @@ type Forwarder struct {
 	log    zerolog.Logger
 
 	mu      sync.Mutex
-	pending []byte
+	pending *dataplatform.LiveSheet
 	wake    chan struct{}
 
 	failures int // in a row; logged with each failure, and when one ends them
@@ -47,32 +48,19 @@ func NewForwarder(baseURL, token string, log zerolog.Logger) *Forwarder {
 	}
 }
 
-// SheetOf is the sheet in a live-stats answer (its data.sheet), or nil when
-// the answer has none: a skipped run, or a sheet the run could not read.
-func SheetOf(answer string) []byte {
-	var env struct {
-		Data struct {
-			Sheet json.RawMessage `json:"sheet"`
-		} `json:"data"`
-	}
-	if json.Unmarshal([]byte(answer), &env) != nil {
-		return nil
-	}
-	if s := bytes.TrimSpace(env.Data.Sheet); len(s) > 0 && !bytes.Equal(s, []byte("null")) {
-		return s
-	}
-	return nil
-}
-
-// Offer takes a live-stats answer. Its sheet, if it has one, replaces any not
-// yet sent.
+// Offer takes a live-stats answer. Its sheet, if it has one (a skipped run has
+// none, nor one that could not read it back), replaces any not yet sent.
 func (f *Forwarder) Offer(answer string) {
-	sheet := SheetOf(answer)
-	if sheet == nil {
+	var got dataplatform.LiveStatsResponse
+	if err := json.Unmarshal([]byte(answer), &got); err != nil {
+		f.log.Warn().Err(err).Str("event", "live_wire_answer_unread").Msg("live_wire_answer_unread")
+		return
+	}
+	if got.Data.Sheet == nil {
 		return
 	}
 	f.mu.Lock()
-	f.pending = sheet
+	f.pending = got.Data.Sheet
 	f.mu.Unlock()
 	select {
 	case f.wake <- struct{}{}:
@@ -98,9 +86,10 @@ func (f *Forwarder) Run(ctx context.Context) {
 	}
 }
 
-func (f *Forwarder) send(ctx context.Context, sheet []byte) {
+func (f *Forwarder) send(ctx context.Context, sheet *dataplatform.LiveSheet) {
+	body, _ := json.Marshal(sheet)
 	start := time.Now()
-	err := f.post(ctx, sheet)
+	err := f.post(ctx, body)
 	took := time.Since(start)
 	if err != nil {
 		f.failures++
@@ -120,13 +109,13 @@ func (f *Forwarder) send(ctx context.Context, sheet []byte) {
 	}
 	f.log.Debug().
 		Str("event", "live_wire_forwarded").
-		Int("bytes", len(sheet)).
+		Int("bytes", len(body)).
 		Dur("duration", took).
 		Msg("live_wire_forwarded")
 }
 
-func (f *Forwarder) post(ctx context.Context, sheet []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.url, bytes.NewReader(sheet))
+func (f *Forwarder) post(ctx context.Context, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -137,9 +126,9 @@ func (f *Forwarder) post(ctx context.Context, sheet []byte) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+	said, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("wire answered %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("wire answered %d: %s", resp.StatusCode, strings.TrimSpace(string(said)))
 	}
 	return nil
 }

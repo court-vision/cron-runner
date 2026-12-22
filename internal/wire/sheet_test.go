@@ -1,9 +1,10 @@
 package wire
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/court-vision/typestry/go/dataplatform"
 )
 
 // A night as the data-platform sends it: Wemby's game in play and a game not
@@ -29,7 +30,7 @@ const night = `{
   ]
 }`
 
-func mustSheet(t *testing.T, body string) *Sheet {
+func mustSheet(t *testing.T, body string) *dataplatform.LiveSheet {
 	t.Helper()
 	s, err := ParseSheet([]byte(body))
 	if err != nil {
@@ -91,6 +92,16 @@ func TestOnlyStampsMovedIsNoChange(t *testing.T) {
 	}
 }
 
+// A value that may be null is compared by what it is, not by where it is kept.
+func TestAValueGoneNullIsAChange(t *testing.T) {
+	prev := mustSheet(t, night)
+	next := mustSheet(t, edit(t, `"espn_id": 5104157`, `"espn_id": null`, `"period": 0, "game_clock": ""`, `"period": null, "game_clock": null`))
+	c := Diff(prev, next)
+	if len(c.Lines) != 1 || c.Lines[0].ESPNID != nil || len(c.Games) != 1 || c.Games[0].Period != nil {
+		t.Fatalf("a null: %+v", c)
+	}
+}
+
 func TestAChangedLineGoesOutWhole(t *testing.T) {
 	prev := mustSheet(t, night)
 	next := mustSheet(t, edit(t, `"fpts": 41,
@@ -100,10 +111,8 @@ func TestAChangedLineGoesOutWhole(t *testing.T) {
 	if c.Snapshot || len(c.Games) != 0 || len(c.Finals) != 0 || len(c.Lines) != 1 {
 		t.Fatalf("one line changed: %+v", c)
 	}
-	var name string
-	_ = json.Unmarshal(c.Lines[0]["player_name"], &name)
-	if name != "Victor Wembanyama" || string(c.Lines[0]["fpts"]) != "44" || string(c.Lines[0]["reb"]) != "9" {
-		t.Fatalf("the line: %v", c.Lines[0])
+	if l := c.Lines[0]; l.PlayerName != "Victor Wembanyama" || l.Fpts != 44 || l.Reb != 9 {
+		t.Fatalf("the line: %+v", l)
 	}
 }
 
@@ -121,8 +130,8 @@ func TestANewLineAndAScoreGoOut(t *testing.T) {
 	if c.Snapshot || len(c.Games) != 1 || len(c.Lines) != 1 || len(c.Finals) != 0 {
 		t.Fatalf("a score and a new line: %+v", c)
 	}
-	if string(c.Games[0]["home_score"]) != "63" || string(c.Lines[0]["player_id"]) != "1630577" {
-		t.Fatalf("what went out: %v %v", c.Games[0], c.Lines[0])
+	if c.Games[0].HomeScore != 63 || c.Lines[0].PlayerID != 1630577 {
+		t.Fatalf("what went out: %+v %+v", c.Games[0], c.Lines[0])
 	}
 }
 
@@ -131,7 +140,7 @@ func TestAGameGoingFinalIsNamedOnce(t *testing.T) {
 	final := edit(t, `"period": 3, "game_clock": "PT08M12.00S", "game_status": 2,`, `"period": 4, "game_clock": "", "game_status": 3,`)
 	next := mustSheet(t, final)
 	c := Diff(prev, next)
-	if len(c.Finals) != 1 || c.Finals[0] != "0022600400" || len(c.Games) != 1 {
+	if len(c.Finals) != 1 || c.Finals[0].GameID != "0022600400" || len(c.Games) != 1 {
 		t.Fatalf("went final: %+v", c)
 	}
 	again := mustSheet(t, final)
@@ -161,12 +170,12 @@ func TestAFinalSurvivesASnapshot(t *testing.T) {
 	final := edit(t, `"period": 3, "game_clock": "PT08M12.00S", "game_status": 2,`, `"period": 4, "game_clock": "", "game_status": 3,`)
 	noFox := mustSheet(t, final)
 	noFox.Lines = noFox.Lines[:1]
-	if c := Diff(prev, noFox); !c.Snapshot || len(c.Finals) != 1 || c.Finals[0] != "0022600400" || len(c.Games) != 0 {
+	if c := Diff(prev, noFox); !c.Snapshot || len(c.Finals) != 1 || c.Finals[0].GameID != "0022600400" || len(c.Games) != 0 {
 		t.Fatalf("a line gone as the game ended: %+v", c)
 	}
 	noLate := mustSheet(t, final)
 	noLate.Games = noLate.Games[:1]
-	if c := Diff(prev, noLate); !c.Snapshot || len(c.Finals) != 1 || c.Finals[0] != "0022600400" {
+	if c := Diff(prev, noLate); !c.Snapshot || len(c.Finals) != 1 || c.Finals[0].GameID != "0022600400" {
 		t.Fatalf("a game gone as another ended: %+v", c)
 	}
 }

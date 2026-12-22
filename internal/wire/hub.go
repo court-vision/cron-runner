@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/court-vision/typestry/go/dataplatform"
 )
 
 // Hub holds the night's sheet and every open stream, and sends each stream
@@ -14,8 +16,8 @@ import (
 // processes is needed.
 type Hub struct {
 	mu       sync.Mutex
-	sheet    *Sheet
-	snapshot []byte // the held sheet, compact JSON: a snapshot's data
+	sheet    *dataplatform.LiveSheet
+	snapshot []byte // the held sheet as JSON: a snapshot's data
 	received time.Time
 	seq      uint64 // the last event id sent
 	streams  map[*stream]struct{}
@@ -135,6 +137,7 @@ type Published struct {
 	Change  Change
 	Streams int // streams it went to
 	Bytes   int // the frames' size, for one stream
+	Sheet   int // the whole sheet's size
 }
 
 // Kind names what went out: "snapshot", "lines" or "none".
@@ -149,55 +152,46 @@ func (p Published) Kind() string {
 	}
 }
 
-// Publish takes a run's sheet (compact is its JSON, compacted) and sends each
-// stream what it changed. A sheet that changed nothing sends nothing.
-func (h *Hub) Publish(s *Sheet, compact []byte) Published {
+// Publish takes a run's sheet and sends each stream what it changed. A sheet
+// that changed nothing sends nothing.
+func (h *Hub) Publish(s *dataplatform.LiveSheet) Published {
+	whole, _ := json.Marshal(s)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	change := Diff(h.sheet, s)
-	h.sheet, h.snapshot, h.received = s, compact, h.now()
+	h.sheet, h.snapshot, h.received = s, whole, h.now()
 	h.published++
-	out := Published{Change: change, Streams: len(h.streams)}
+	out := Published{Change: change, Streams: len(h.streams), Sheet: len(whole)}
 	if change.Empty() {
 		return out
 	}
 	var frames [][]byte
+	add := func(event string, data []byte) {
+		h.seq++
+		frames = append(frames, frame(h.seq, event, data))
+	}
+	part := func(games []dataplatform.LiveSheetGame, lines []dataplatform.LiveSheetLine) []byte {
+		data, _ := json.Marshal(dataplatform.LiveSheet{
+			GameDate: s.GameDate, WrittenAt: s.WrittenAt, Games: games, Lines: lines,
+		})
+		return data
+	}
 	switch {
 	case change.Snapshot:
-		h.seq++
-		frames = append(frames, frame(h.seq, "snapshot", compact))
+		add("snapshot", whole)
 	case len(change.Games) > 0 || len(change.Lines) > 0:
-		data, _ := json.Marshal(struct {
-			GameDate  string  `json:"game_date"`
-			WrittenAt *string `json:"written_at"`
-			Games     []Item  `json:"games"`
-			Lines     []Item  `json:"lines"`
-		}{s.GameDate, s.WrittenAt, nonNil(change.Games), nonNil(change.Lines)})
-		h.seq++
-		frames = append(frames, frame(h.seq, "lines", data))
+		add("lines", part(change.Games, change.Lines))
 	}
 	// A game that went final says so after the sheet that shows it, snapshot
 	// or lines, so a browser's "game over" never comes before its last line.
-	for _, id := range change.Finals {
-		data, _ := json.Marshal(struct {
-			GameDate string `json:"game_date"`
-			GameID   string `json:"game_id"`
-		}{s.GameDate, id})
-		h.seq++
-		frames = append(frames, frame(h.seq, "final", data))
+	for _, g := range change.Finals {
+		add("final", part([]dataplatform.LiveSheetGame{g}, []dataplatform.LiveSheetLine{}))
 	}
 	for _, f := range frames {
 		out.Bytes += len(f)
 		h.send(f)
 	}
 	return out
-}
-
-func nonNil(items []Item) []Item {
-	if items == nil {
-		return []Item{}
-	}
-	return items
 }
 
 // CloseAll ends every stream and takes no new one (the wire is shutting down:

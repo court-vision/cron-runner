@@ -8,6 +8,7 @@ import (
 	"gofer/internal/scheduler"
 	"gofer/internal/task"
 
+	"github.com/court-vision/typestry/go/dataplatform"
 	"github.com/rs/zerolog"
 )
 
@@ -410,7 +411,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	// tick whose pipeline failed is reported failed though it answered 200.
 	// Each live run's answer carries the night as the run left it; the live
 	// wire streams it to browsers.
-	live := trigger("live-stats", "/v1/internal/pipelines/live-stats")
+	live := trigger("live-stats", dataplatform.TriggerLiveStatsPath())
 	live.Then = targets.Wire
 	// With no game on, the 5 s tick goes back to every 15 s (liveQuietEvery).
 	live.Quiet = pipeline.Quiet
