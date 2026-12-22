@@ -173,6 +173,12 @@ import (
 //	               the engine answers once its new state is published (about
 //	               150 ms for the league), or 200 skipped when it has no
 //	               database. Registered only when FEATURES_SERVER_ENDPOINT is set.
+//	               When the answer says new prices were published, the same run
+//	               then calls POST /v1/internal/night-prices on the
+//	               data-platform, which keeps what they say of tonight's games
+//	               (reported as night-prices; a failure of it doesn't fail the
+//	               rerun). Once every game has tipped off its answer says when
+//	               the next day begins, and it isn't called before then.
 //	news-claims    The news reader (Jev, in shadow): what each new injury,
 //	               availability or lineup item says about its players' next game,
 //	               stored in nba.news_claims. Events only: news.to_read (the
@@ -263,6 +269,10 @@ const newsTimeout = 4 * time.Minute
 // and the hours before and after the games report (nba.cron_job_runs) and read
 // the scoreboard on a day without games no more often than they did.
 const liveQuietEvery = 15 * time.Second
+
+// nightPricesTimeout bounds the call that keeps the night's prices, retries
+// included: the engine's next rerun waits for it, and the app reads the engine.
+const nightPricesTimeout = 15 * time.Second
 
 // engineInputs are the event kinds the pricing engine reruns on: every write to
 // a table it reads (the triggers in backend migration 0066), each final box
@@ -590,13 +600,22 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	if targets.Features != nil {
 		rerun := trigger("engine-rerun", "/v1/rerun")
 		rerun.Client = targets.Features
+		// New prices are an event of their own: the data-platform keeps what
+		// they say of tonight's games, until each tips off.
+		priced := &task.FollowedTask{
+			First:         rerun,
+			Follow:        trigger("night-prices", "/v1/internal/night-prices"),
+			When:          pipeline.NewPrices,
+			FollowTimeout: nightPricesTimeout,
+			RestUntil:     pipeline.RestUntil,
+		}
 		defs = append(defs, scheduler.JobDef{
 			Name:      "engine-rerun",
 			Schedule:  dayTurnET + "5 3 * * *", // the day turning: 3:05 AM ET
 			On:        engineInputs,
 			Singleton: true,
 			Timeout:   2 * time.Minute,
-			Task:      rerun,
+			Task:      priced,
 		})
 	}
 	return defs

@@ -130,8 +130,11 @@ func TestRegisterAllDefinitions(t *testing.T) {
 		}
 
 		tt, ok := got.Task.(*task.TriggerTask)
+		if followed, is := got.Task.(*task.FollowedTask); is {
+			tt, ok = followed.First, true
+		}
 		if !ok {
-			t.Errorf("%s: task is %T, want *task.TriggerTask", want.name, got.Task)
+			t.Errorf("%s: task is %T, want a trigger", want.name, got.Task)
 			continue
 		}
 		if tt.Endpoint != want.endpoint {
@@ -298,6 +301,31 @@ func TestEventJobs(t *testing.T) {
 	// pre-game team is a backend call or two: eight teams a call.
 	if got := sched.EventBatches(); len(got) != 2 || got["scheduled-pickups"] != 4 || got["pre-game"] != 8 {
 		t.Errorf("event batches = %v, want scheduled-pickups 4 and pre-game 8", got)
+	}
+}
+
+// Only the engine's rerun is followed: by the data-platform keeping the night's
+// prices, reported under its own name, when the answer says there are new ones.
+func TestOnlyTheRerunIsFollowed(t *testing.T) {
+	for _, def := range testRegistry(t) {
+		followed, ok := def.Task.(*task.FollowedTask)
+		if ok != (def.Name == "engine-rerun") {
+			t.Errorf("%s: followed = %v", def.Name, ok)
+		}
+		if !ok {
+			continue
+		}
+		next := followed.Follow
+		if next.Endpoint != "/v1/internal/night-prices" || next.Client.BaseURL() != "http://data.test" ||
+			next.ReportName() != "night-prices" || next.Reporter == nil {
+			t.Errorf("followed by %s%s reported as %q", next.Client.BaseURL(), next.Endpoint, next.ReportName())
+		}
+		if followed.FollowTimeout <= 0 || followed.FollowTimeout >= def.Timeout {
+			t.Errorf("follow timeout = %v, want under the job's %v", followed.FollowTimeout, def.Timeout)
+		}
+		if !followed.When(`{"refreshed":{"outcome":"rerun","players":3}}`) || followed.RestUntil == nil {
+			t.Error("not wired to the engine's answer or to when to rest")
+		}
 	}
 }
 
