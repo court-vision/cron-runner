@@ -1,4 +1,4 @@
-module cron-runner
+module gofer
 
 go 1.25.0
 

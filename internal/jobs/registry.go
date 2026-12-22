@@ -3,10 +3,10 @@ package jobs
 import (
 	"time"
 
-	"cron-runner/internal/pipeline"
-	"cron-runner/internal/reporter"
-	"cron-runner/internal/scheduler"
-	"cron-runner/internal/task"
+	"gofer/internal/pipeline"
+	"gofer/internal/reporter"
+	"gofer/internal/scheduler"
+	"gofer/internal/task"
 
 	"github.com/rs/zerolog"
 )
@@ -31,7 +31,7 @@ import (
 //
 // A job is started by its clock (Schedule), by events (On), or both. An event
 // is a write to our own tables: a trigger adds a row to ops.events and
-// notifies cron-runner, which sends the job the events it has not handled, in
+// notifies the clock, which sends the job the events it has not handled, in
 // the request body ({"trigger":"event","events":[...]}), a couple of seconds
 // after the first notify. Polls of outside sources stay clocks; nothing in
 // another service polls our own data. See internal/events and the "One trigger
@@ -167,7 +167,7 @@ import (
 //	               stores them). Its clock is the day turning: the engine prices
 //	               from the fantasy day, which turns at 3 AM ET, so it runs at
 //	               3:05 AM ET (CRON_TZ, whatever the offset). The engine
-//	               has no poll of its own, and cron-runner's backstop pass
+//	               has no poll of its own, and the clock's backstop pass
 //	               covers a missed notify. POST /v1/rerun on the
 //	               features service (FEATURES_SERVER_ENDPOINT, FEATURES_TOKEN);
 //	               the engine answers once its new state is published (about
@@ -244,7 +244,7 @@ import (
 //	               and whether each pipeline ran when it was due), whose
 //	               failures go to the owners as ops alerts: each critical check
 //	               that failed pushes, and the warning checks that failed go in
-//	               one email (triggered_by=cron-runner; a run by hand sends no
+//	               one email (triggered_by=gofer; a run by hand sends no
 //	               list). One clock, 7:00 AM ET (CRON_TZ): the day has turned and
 //	               last night's work is due, so every morning has a night to
 //	               check. POST /v1/internal/quality/run on the data platform; it
@@ -497,7 +497,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	claims.CheckStatus = true
 	// The morning check answers once its checks are done; what failed is the data
 	// platform's to alert on, so a run that checked is a success.
-	quality := trigger("data-quality", "/v1/internal/quality/run?triggered_by=cron-runner")
+	quality := trigger("data-quality", "/v1/internal/quality/run?triggered_by=gofer")
 	quality.Client = client.WithRequestTimeout(qualityTimeout)
 	defs = append(defs,
 		scheduler.JobDef{
@@ -525,7 +525,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	)
 
 	if targets.API != nil {
-		// The backend's jobs (step 3): cron-runner calls the backend straight. The
+		// The backend's jobs (step 3): the clock calls the backend straight. The
 		// pickups executor and Dime's asks and check-ins run on their rows' due
 		// events (step 4); the retention sweep stays a daily clock.
 		api := func(name, endpoint string, timeout time.Duration) *task.TriggerTask {

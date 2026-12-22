@@ -1,11 +1,22 @@
-# cron-runner
+# gofer
 
-A small, always-on Go service that triggers [Court Vision](https://github.com/court-vision)'s scheduled data pipelines. It runs an in-process cron scheduler, and on each tick fires one authenticated `POST` at a `data-platform` pipeline endpoint, then reports the outcome back to the data-platform so the ops dashboard can show it.
+[Court Vision](https://github.com/court-vision)'s orchestration repo: it decides when work runs and in what order, and carries signals between the other services and to browsers. It runs errands and owns none of the work: no tables, no rules about teams. (Named `cron-runner` until December 2026.)
 
-## How it fits into Court Vision
+Four Railway services build from here. Each runs one binary, and the binary, its folder, its Dockerfile and its Railway service share a name:
+
+| Service | Folder | Dockerfile | What it does |
+|---|---|---|---|
+| `clock` | `cmd/clock` | `Dockerfile.clock` | The clocks for outside sources and the events listener: starts every scheduled and event job. Most of this README. |
+| `live-wire` | `cmd/live-wire` | `Dockerfile.live-wire` | Streams live stats to open browsers. See **The live wire**. |
+| `flows` | `cmd/flows` | `Dockerfile.flows` | The durable flows Restate runs. See **Durable flows on Restate**. |
+| `restate` | `restate` | `Dockerfile.restate` | Restate's server: the pinned image, its settings and its key maker. |
+
+`clock` is a small, always-on Go service that triggers the scheduled data pipelines. It runs an in-process cron scheduler, and on each tick fires one authenticated `POST` at a `data-platform` pipeline endpoint, then reports the outcome back to the data-platform so the ops dashboard can show it.
+
+## How the clock fits into Court Vision
 
 ```
- cron-runner (one Railway service, one Go process)
+ clock (one Railway service, one Go process)
  ┌───────────────────────────────────────────────┐
  │ gocron scheduler (UTC)                        │
  │   pre-game ─┐                                 │
@@ -22,18 +33,24 @@ A call should be one that has work (James, 2026-12-13: "there should be no conce
 
 ## Tech stack
 
-- **Go 1.22**, standard library `net/http`
+- **Go 1.25**, standard library `net/http`
 - [`gocron/v2`](https://github.com/go-co-op/gocron) — in-process cron scheduler (robfig/cron syntax)
 - [`zerolog`](https://github.com/rs/zerolog) — structured JSON logging
-- Built as a static binary (`CGO_ENABLED=0`) into a `FROM scratch` image
+- Built as static binaries (`CGO_ENABLED=0`), one per service, into `FROM scratch` images (Restate's is its own pinned image)
 
 ## Directory structure
 
 ```
-cron-runner/
-├── main.go                    # Loads config, builds client + reporter, registers jobs, starts scheduler + HTTP server
+gofer/
+├── cmd/
+│   ├── clock/main.go          # Loads config, builds client + reporter, registers jobs, starts scheduler + HTTP server
+│   ├── live-wire/main.go      # The live wire's server
+│   └── flows/main.go          # The flows service: serves the flows to Restate and registers them with it
+├── restate/
+│   ├── entrypoint.sh          # Restate's startup: its request identity key, then the server
+│   └── keygen/main.go         # Makes that key on the first boot
 ├── internal/
-│   ├── config/config.go       # Env var loading and validation (global settings only)
+│   ├── config/config.go       # The clock's env var loading and validation (global settings only)
 │   ├── jobs/registry.go       # THE job table — one JobDef per scheduled job
 │   ├── scheduler/scheduler.go # gocron wrapper: UTC, singleton mode, per-job timeout, run history, event runs (RunEvents)
 │   ├── events/                # The events listener: LISTEN cv_events, ops.events reads, due timers, catch-up, 10-min backstop
@@ -42,17 +59,14 @@ cron-runner/
 │   ├── retry/retry.go         # Exponential backoff with Retry-After support
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
-│   ├── wire/                  # The live wire: sheet diffs, the stream hub and server, and cron-runner's forwarder
+│   ├── wire/                  # The live wire: sheet diffs, the stream hub and server, and the clock's forwarder
 │   ├── flows/                 # The durable flows Restate runs (the Pickup object), their backend steps, registration
 │   └── logger/logger.go       # zerolog setup (JSON or console)
-├── cmd/live-wire/main.go      # The live wire's own binary (a second Railway service, Dockerfile.wire)
-├── cmd/flows/main.go          # The flows service's binary (a third Railway service, Dockerfile.flows)
-├── Dockerfile
-├── Dockerfile.wire
+├── Dockerfile.clock           # One per service (Railway: RAILWAY_DOCKERFILE_PATH)
+├── Dockerfile.live-wire
 ├── Dockerfile.flows
-├── Dockerfile.restate         # Restate's server: the pinned image and its settings (a fourth Railway service)
-├── restate-entrypoint.sh      # Restate's startup: its request identity key (cmd/restate-keygen), then the server
-├── .env.example               # Local defaults; copy to .env
+├── Dockerfile.restate
+├── .env.example               # The clock's local defaults; copy to .env
 ├── go.mod
 └── go.sum
 ```
@@ -82,7 +96,7 @@ All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA ga
 | `late-scratch` | event `verdict.reaction` only | when the availability run records a late scratch | backend API `/v1/internal/jobs/events/late-scratch` | Each change is answered on every team whose Late scratches level is notify or act, in the order the verdicts changed, and the owner emailed. The backend answers each change once however often it is sent, and `500` when one must be sent again. Its request gets 9 minutes of the job's 10. Registered only when `BACKEND_INTERNAL_URL` is set. |
 | `dime-asks` | event `ask.due` only (due events) | when a waiting ask falls due | backend API `/v1/internal/jobs/asks/run` | No clock: each waiting ask holds its time as a due event (backend migration 0070), so it starts a second after its minute. The backend starts each ask named, once, as a check-in of its own: one Dime turn on the check-ins budget. One whose team has a check-in running waits until that check-in ends, which puts it back on the bus; one still waiting an hour past its time is missed. The turns run on in the backend, so the call answers at once. Registered only when `BACKEND_INTERNAL_URL` is set. Until step 4 every minute, about 1,440 calls a day that nearly always found nothing due; until step 3 through the data-platform. |
 | `question-retention` | `20 9 * * *` | daily 09:20 UTC | backend API `/v1/internal/jobs/ai/questions/redact` | Nulls the text and context of AI questions past 90 days; `500` when the sweep failed (the next day's tries again). Registered only when `BACKEND_INTERNAL_URL` is set (until step 3 each API worker ran the sweep in a loop of its own). |
-| `data-quality` | `CRON_TZ=America/New_York 0 7 * * *` | 7:00 AM ET (12:00 UTC in EST, 11:00 in EDT) | `/v1/internal/quality/run?triggered_by=cron-runner` | The morning check: the data-platform's quality suite (every table's structure, the last due night's tables against each other, and whether each pipeline ran when it was due), a few seconds of SQL. Its failures are the data-platform's to alert on: each critical check that failed pushes to the owners, and the warning checks that failed go in one email (only this run sends that list). The clock is the day turning: by 7 AM last night is due, so every morning has a night to check. Until 2026-12 a GitHub Actions schedule meant for 11:00 UTC that fired anywhere from 02:00 to 20:00 UTC. |
+| `data-quality` | `CRON_TZ=America/New_York 0 7 * * *` | 7:00 AM ET (12:00 UTC in EST, 11:00 in EDT) | `/v1/internal/quality/run?triggered_by=gofer` | The morning check: the data-platform's quality suite (every table's structure, the last due night's tables against each other, and whether each pipeline ran when it was due), a few seconds of SQL. Its failures are the data-platform's to alert on: each critical check that failed pushes to the owners, and the warning checks that failed go in one email (only this run sends that list). The clock is the day turning: by 7 AM last night is due, so every morning has a night to check. Until 2026-12 a GitHub Actions schedule meant for 11:00 UTC that fired anywhere from 02:00 to 20:00 UTC. |
 
 Job-level settings that apply to all of the above:
 
@@ -148,18 +162,18 @@ Not yet on events (2026-12-18): `daily-rankings` and `engine-rerun` keep their 3
 
 ## Running locally
 
-**Prerequisites:** Go 1.22+ and a `PIPELINE_API_TOKEN` for the data-platform you are pointing at (use a dev deployment, never production, unless you mean to trigger real pipelines).
+**Prerequisites:** Go 1.25+ and a `PIPELINE_API_TOKEN` for the data-platform you are pointing at (use a dev deployment, never production, unless you mean to trigger real pipelines).
 
 ```bash
 cp .env.example .env      # then fill in PIPELINE_API_TOKEN
 source .env
-go run .                  # scheduler starts immediately; GET http://localhost:8082/status
+go run ./cmd/clock        # scheduler starts immediately; GET http://localhost:8082/status
 
 go build ./... && go vet ./... && go test ./...
-docker build -t cron-runner .
+docker build -f Dockerfile.clock -t clock .
 ```
 
-Jobs fire on their real UTC schedule, so a local run mostly idles. To exercise an endpoint by hand, `curl -X POST -H "Authorization: Bearer $PIPELINE_API_TOKEN" "$BACKEND_URL/v1/internal/pipelines/pre-game?force=true"` — the gates accept `?force=true` / `?date=YYYY-MM-DD` for manual runs and backfills.
+Jobs fire on their real UTC schedule, so a local run mostly idles. To exercise an endpoint by hand, `curl -X POST -H "Authorization: Bearer $PIPELINE_API_TOKEN" "$DATA_PLATFORM_URL/v1/internal/pipelines/pre-game?force=true"` — the gates accept `?force=true` / `?date=YYYY-MM-DD` for manual runs and backfills.
 
 ## Environment variables
 
@@ -167,7 +181,7 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `BACKEND_URL` | yes | `https://data.courtvision.dev` | Origin of the **data-platform** (not the backend API). Every job POSTs to `$BACKEND_URL/v1/internal/pipelines/*` and reports to `$BACKEND_URL/v1/internal/cron/job-runs`. |
+| `DATA_PLATFORM_URL` | yes | `https://data.courtvision.dev` | Origin of the **data-platform** (named `BACKEND_URL` until 2026-12). Every job POSTs to `$DATA_PLATFORM_URL/v1/internal/pipelines/*` and reports to `$DATA_PLATFORM_URL/v1/internal/cron/job-runs`. |
 | `PIPELINE_API_TOKEN` | yes | — | Bearer token sent on every request (`Authorization: Bearer <token>`). |
 | `HEARTBEAT_URL` | no | — | An outside uptime monitor's heartbeat URL (Better Stack, Healthchecks): a `GET` after a clock run's success report reaches the data-platform, at most once a minute. Must be `https://` (the URL is the monitor's credential; anything else is logged as an error and the heartbeat stays off), a redirect off https is refused, and logs name only its host. Unset: off. See **Alerting**. |
 | `DATABASE_URL` | no | — | Postgres, for the events listener (`LISTEN cv_events`, `ops.events`). On Railway a reference to the Postgres service's private URL. Unset: no events, clocks only. |
@@ -271,7 +285,7 @@ The run report itself (`POST /v1/internal/cron/job-runs`) is sent asynchronously
 
 ## Alerting
 
-The cron-runner does not alert on its own and carries no Sentry SDK. Three layers cover it:
+The clock does not alert on its own and carries no Sentry SDK. Three layers cover it:
 
 - **Job failures** are alerted by the data-platform, not here. Every run's `RunReport` lands in `nba.cron_job_runs`, and the data-platform's alert notifier fires on a *streak* of consecutive failures per job (thresholds are per job — e.g. nine `live-stats` failures in a row, 45 s at its 5 s tick) and again on recovery. A single failed tick is noise by design, since the next tick retries; that is why the threshold is a streak and why the reporter retries a failed report once. The alerts reach the owners by push (data-platform `OPS_ALERT_USER_IDS`).
 - **A crashed or restart-looping process** is caught by Railway: the project webhook (deploy failed, crashed, out of memory) posts to the data-platform's `/v1/webhooks/railway`, which alerts the owners, and the service's healthcheck path is `/health`.
@@ -293,7 +307,7 @@ For a manual look, `GET /health` says which commit is running and `GET /status` 
    },
    ```
 
-   `trigger(name, endpoint)` builds a `TriggerTask` that POSTs `$BACKEND_URL` + endpoint (query strings are preserved) and reports the run under `name`. For anything other than a fire-and-forget POST, implement `task.Task` (`Name()` + `Run(ctx) error`) and pass that instead.
+   `trigger(name, endpoint)` builds a `TriggerTask` that POSTs `$DATA_PLATFORM_URL` + endpoint (query strings are preserved) and reports the run under `name`. For anything other than a fire-and-forget POST, implement `task.Task` (`Name()` + `Run(ctx) error`) and pass that instead.
 
    A job started by writes to our own tables takes `On: []string{"<kind>"}` (with or without a `Schedule`); its kind needs a trigger in a backend migration, and a row in `eventJobs` in the registry test and in the **Events** table above. A job that runs at a row's own time takes that row's due kind the same way (its writer calls `ops.emit_due`); set `Batch` when each event is real work.
 
@@ -303,13 +317,13 @@ For a manual look, `GET /health` says which commit is running and `GET /status` 
 
 4. If the data-platform dashboard should attribute a pipeline to the new job, add the mapping to `PIPELINE_CRON_JOB_MAP` in the data-platform's `api/v1/dashboard.py`.
 
-Nothing else changes: `main.go` registers whatever the registry returns, and `/status` picks the job up automatically.
+Nothing else changes: `cmd/clock/main.go` registers whatever the registry returns, and `/status` picks the job up automatically.
 
 ## Railway deployment
 
-One service, built from `Dockerfile`, always on (this is **not** a Railway cron-schedule service — the process schedules itself).
+The `clock` service, built from `Dockerfile.clock` (`RAILWAY_DOCKERFILE_PATH`), always on (this is **not** a Railway cron-schedule service — the process schedules itself).
 
-- Variables: `BACKEND_URL` (the data-platform's public origin), `PIPELINE_API_TOKEN` (must match the data-platform's), `DATABASE_URL` (`${{Postgres.DATABASE_URL}}`, the private URL, for events), `FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN` (references to the backend's variables of those names), `BACKEND_INTERNAL_URL` (a reference to the data-platform's), optionally `HEARTBEAT_URL` and `LOG_LEVEL`.
+- Variables: `DATA_PLATFORM_URL` (the data-platform on the private network, `http://data-platform:8001`), `PIPELINE_API_TOKEN` (must match the data-platform's), `DATABASE_URL` (`${{Postgres.DATABASE_URL}}`, the private URL, for events), `FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN` (references to the backend's variables of those names), `BACKEND_INTERNAL_URL` (a reference to the data-platform's), optionally `HEARTBEAT_URL` and `LOG_LEVEL`.
 - Health check: `GET /health` on Railway's `PORT` (the service falls back to it when `HTTP_PORT` is unset). Always `200` while the process runs, so a failing check means the process is down, not degraded.
 - Alerts: none from this service — see **Alerting**. The project webhook for failed, crashed and out-of-memory deploys points at the data-platform's `/v1/webhooks/railway`.
 - Restart policy: always. On `SIGTERM` the scheduler stops accepting ticks, in-flight runs get `DRAIN_TIMEOUT` to finish, then the HTTP server closes.
@@ -317,16 +331,16 @@ One service, built from `Dockerfile`, always on (this is **not** a Railway cron-
 
 ## The live wire
 
-The live wire streams live stats to the browsers that have the app open, as server-sent events. It is a second binary in this repo (`cmd/live-wire`, code in `internal/wire`) and its own Railway service, so the job runner never holds browser connections.
+The live wire streams live stats to the browsers that have the app open, as server-sent events. It is its own binary (`cmd/live-wire`, code in `internal/wire`) and Railway service, so the clock never holds browser connections.
 
 ```
- live-stats tick (5 s)  ──► data-platform run ──answer carries the sheet──► cron-runner
+ live-stats tick (5 s)  ──► data-platform run ──answer carries the sheet──► clock
                                                                               │ POST /v1/sheet (private network, token)
                                                                               ▼
                                          browsers ◄── GET /v1/live/stream ── live wire (holds the night's last sheet)
 ```
 
-The writer's own answer is the push: the data-platform answers each live run with the night as the run left it (every game's newest score snapshot, every player's line), cron-runner hands that sheet to the wire after the run (`TriggerTask.Then`; the job never waits for the wire, and a newer sheet replaces one not yet sent), and the wire sends every open stream what changed. Nothing watches a table, and the wire polls nothing.
+The writer's own answer is the push: the data-platform answers each live run with the night as the run left it (every game's newest score snapshot, every player's line), the clock hands that sheet to the wire after the run (`TriggerTask.Then`; the job never waits for the wire, and a newer sheet replaces one not yet sent), and the wire sends every open stream what changed. Nothing watches a table, and the wire polls nothing.
 
 A stream (`GET /v1/live/stream`, public, read only: the same data `GET /v1/live/players/today` serves) gets:
 
@@ -340,16 +354,16 @@ plus `retry: 2000` when it opens, a `: ping` comment every 20 s, and an end afte
 
 | Wire variable | Default | Description |
 |---|---|---|
-| `LIVE_WIRE_TOKEN` | required | What cron-runner sends with each sheet. |
+| `LIVE_WIRE_TOKEN` | required | What the clock sends with each sheet. |
 | `PORT` | `8083` | Railway injects it. |
 | `LIVE_WIRE_ORIGINS` | `https://www.courtvision.dev,https://courtvision.dev,http://localhost:3000` | Pages allowed to open a stream. |
 | `LIVE_WIRE_MAX_STREAMS` / `LIVE_WIRE_MAX_PER_ADDR` | `2000` / `8` | Caps (503 / 429 past them, with `Retry-After`). |
 | `LIVE_WIRE_BUFFER` | `16` | Events a stream may fall behind before it is cut. |
 | `LIVE_WIRE_HEARTBEAT` / `LIVE_WIRE_STREAM_LIFE` | `20s` / `10m` | |
 
-The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival). cron-runner logs `live_wire_forward_failed` when a sheet does not get through.
+The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival). The clock logs `live_wire_forward_failed` when a sheet does not get through.
 
-Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.wire`, `LIVE_WIRE_TOKEN` set, a public domain; on cron-runner's service, `LIVE_WIRE_URL` (the wire's private URL, `http://<service>.railway.internal:<port>`) and `LIVE_WIRE_TOKEN` (a reference to the wire's). Run it locally with `LIVE_WIRE_TOKEN=dev go run ./cmd/live-wire`.
+Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.live-wire`, `LIVE_WIRE_TOKEN` set, a public domain; on the clock's service, `LIVE_WIRE_URL` (the wire's private URL, `http://<service>.railway.internal:<port>`) and `LIVE_WIRE_TOKEN` (a reference to the wire's). Run it locally with `LIVE_WIRE_TOKEN=dev go run ./cmd/live-wire`.
 
 ## Durable flows on Restate
 
@@ -382,7 +396,7 @@ error. The backend waits on a schedule only so long; if the answer
 doesn't come, it settles the pickup in the database itself (the row if the write got in, otherwise a
 cancelled row under its id that a late write finds and leaves untimed), so the desk and the object
 always agree. The rows the object times say `timed_by = 'restate'`
-(backend migration 0077): they record no due event, and cron-runner's pickup runs never claim them.
+(backend migration 0077): they record no due event, and the clock's pickup runs never claim them.
 
 The flows service holds nothing between calls and polls nothing. At startup it registers itself
 with Restate's admin API (once; retried for three minutes until Restate lists this build's
@@ -399,7 +413,7 @@ lists it, the process exits with an error and Railway starts it again.
 | `PORT` | `9080` | |
 
 Restate signs what it sends with an ed25519 key that its image makes on the first boot, on its volume
-(`/restate-data/identity/request-identity.pem`, by `cmd/restate-keygen` from `restate-entrypoint.sh`), so the
+(`/restate-data/identity/request-identity.pem`, by `restate/keygen` from `restate/entrypoint.sh`), so the
 private key never leaves Restate's container. Restate logs the public half at startup (`Loaded request
 identity key`, `kid: publickeyv1_...`): that goes in flows' `RESTATE_IDENTITY_KEYS`. A new volume makes a new
 key, and flows refuses Restate until its kid is set. To rotate: delete the file, restart Restate, and set
@@ -449,14 +463,14 @@ it also runs the object end to end against a fake backend.
 
 ## Logging
 
-Structured JSON by default (`LOG_JSON=true`). Every line carries `service=cron-runner`, a `component` (`scheduler`, `pipeline-client`, `reporter`, `http-server`) and, for job output, `job=<name>`.
+Structured JSON by default (`LOG_JSON=true`). Every line carries `service=<the service>` (`clock` here), a `component` (`scheduler`, `pipeline-client`, `reporter`, `http-server`) and, for job output, `job=<name>`.
 
 Every trigger generates a UUID `correlation_id`. It is attached to the pipeline-client lines (retries included) and to the `trigger_succeeded` / `trigger_failed` line, and is sent to the data-platform as `X-Correlation-ID`, where it appears on the matching `http_request` log line. To follow a failure across services: find the `trigger_failed` line here, copy its `correlation_id`, and grep for it in the data-platform's logs.
 
 ```json
-{"level":"info","service":"cron-runner","component":"scheduler","job":"post-game","time":"2026-11-01T02:15:00Z","message":"job_started"}
-{"level":"info","service":"cron-runner","component":"pipeline-client","correlation_id":"6f0c2b1e-4d1a-4c3b-9a7e-2f8d5c1b0a94","endpoint":"/v1/internal/pipelines/post-game","status_code":200,"attempts":1,"duration":"245ms","time":"2026-11-01T02:15:00Z","message":"endpoint triggered successfully"}
-{"level":"info","service":"cron-runner","job":"post-game","correlation_id":"6f0c2b1e-4d1a-4c3b-9a7e-2f8d5c1b0a94","attempts":1,"status_code":200,"duration":"245ms","time":"2026-11-01T02:15:00Z","message":"trigger_succeeded"}
+{"level":"info","service":"clock","component":"scheduler","job":"post-game","time":"2026-11-01T02:15:00Z","message":"job_started"}
+{"level":"info","service":"clock","component":"pipeline-client","correlation_id":"6f0c2b1e-4d1a-4c3b-9a7e-2f8d5c1b0a94","endpoint":"/v1/internal/pipelines/post-game","status_code":200,"attempts":1,"duration":"245ms","time":"2026-11-01T02:15:00Z","message":"endpoint triggered successfully"}
+{"level":"info","service":"clock","job":"post-game","correlation_id":"6f0c2b1e-4d1a-4c3b-9a7e-2f8d5c1b0a94","attempts":1,"status_code":200,"duration":"245ms","time":"2026-11-01T02:15:00Z","message":"trigger_succeeded"}
 ```
 
 Set `LOG_JSON=false` for a human-readable console writer during local development.

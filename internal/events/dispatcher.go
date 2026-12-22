@@ -1,4 +1,4 @@
-// Package events is cron-runner's events listener: the one place that hears
+// Package events is the clock's events listener: the one place that hears
 // writes to our own tables and starts the jobs that react to them.
 //
 // A write some job reacts to adds a row to ops.events and calls
@@ -42,7 +42,7 @@ import (
 	"sync"
 	"time"
 
-	"cron-runner/internal/task"
+	"gofer/internal/task"
 
 	"github.com/rs/zerolog"
 )

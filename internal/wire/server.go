@@ -25,7 +25,7 @@ const writeWait = 30 * time.Second
 // Server is the wire's HTTP face.
 //
 //	GET  /v1/live/stream  a browser's stream (public, read only)
-//	POST /v1/sheet        a live run's sheet, from cron-runner (Bearer token)
+//	POST /v1/sheet        a live run's sheet, from the clock (Bearer token)
 //	GET  /health          up
 //	GET  /status          the hub: streams, sheets taken, the held sheet
 type Server struct {
@@ -189,7 +189,7 @@ func (s *Server) streamLife() time.Duration {
 	return s.life - time.Duration(rand.Int64N(tenth))
 }
 
-// sheet takes a live run's sheet from cron-runner and sends each stream what
+// sheet takes a live run's sheet from the clock and sends each stream what
 // it changed.
 func (s *Server) sheet(w http.ResponseWriter, r *http.Request) {
 	auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")

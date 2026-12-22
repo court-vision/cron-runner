@@ -46,7 +46,7 @@ jobs:
 
       - name: Images build
         run: |
-          docker build -q -f Dockerfile -t cron-runner .
-          docker build -q -f Dockerfile.wire -t live-wire .
+          docker build -q -f Dockerfile.clock -t clock .
+          docker build -q -f Dockerfile.live-wire -t live-wire .
           docker build -q -f Dockerfile.flows -t flows .
           docker build -q -f Dockerfile.restate -t restate .

@@ -11,7 +11,7 @@ import (
 type Config struct {
 	// Port the wire listens on: PORT (Railway injects it), else 8083.
 	Port string
-	// Token cron-runner sends with each sheet (LIVE_WIRE_TOKEN, required).
+	// Token the clock sends with each sheet (LIVE_WIRE_TOKEN, required).
 	Token string
 	// Origins are the pages allowed to open a stream (LIVE_WIRE_ORIGINS, comma
 	// separated). A request from any other page is refused; one with no Origin
@@ -80,7 +80,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		LogJSON:    jsonLogs,
 	}
 	if c.Token == "" {
-		return c, errors.New("LIVE_WIRE_TOKEN is required: it is what cron-runner sends with each sheet")
+		return c, errors.New("LIVE_WIRE_TOKEN is required: it is what the clock sends with each sheet")
 	}
 	return c, nil
 }

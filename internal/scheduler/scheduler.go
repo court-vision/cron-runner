@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"cron-runner/internal/task"
+	"gofer/internal/task"
 
 	"github.com/go-co-op/gocron/v2"
 	"github.com/google/uuid"

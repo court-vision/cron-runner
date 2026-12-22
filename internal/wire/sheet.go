@@ -4,10 +4,10 @@
 // The live-stats job (internal/jobs) calls the data-platform every 5 s while
 // games are on. When a run's writes are in, its answer carries the night as the
 // run left it: every game's newest score snapshot and every player's line (the
-// data-platform's services/live_sheet.py). cron-runner hands that sheet to the
+// data-platform's services/live_sheet.py). The clock hands that sheet to the
 // wire (Forwarder, here), and the wire (cmd/live-wire, its own Railway service)
 // streams what changed to every open browser. The writer's own answer is the
-// push: nothing watches a table, and cron-runner stays the only thing that
+// push: nothing watches a table, and the clock stays the only thing that
 // ticks. The "Pushed live stats" plan has the why.
 //
 // What a browser gets, on one stream (GET /v1/live/stream):

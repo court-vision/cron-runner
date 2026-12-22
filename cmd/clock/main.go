@@ -8,15 +8,15 @@ import (
 	"syscall"
 	_ "time/tzdata" // the image has no zoneinfo; the ET clocks (CRON_TZ=America/New_York) need it
 
-	"cron-runner/internal/config"
-	"cron-runner/internal/events"
-	"cron-runner/internal/jobs"
-	"cron-runner/internal/logger"
-	"cron-runner/internal/pipeline"
-	"cron-runner/internal/reporter"
-	"cron-runner/internal/scheduler"
-	"cron-runner/internal/server"
-	"cron-runner/internal/wire"
+	"gofer/internal/config"
+	"gofer/internal/events"
+	"gofer/internal/jobs"
+	"gofer/internal/logger"
+	"gofer/internal/pipeline"
+	"gofer/internal/reporter"
+	"gofer/internal/scheduler"
+	"gofer/internal/server"
+	"gofer/internal/wire"
 )
 
 func main() {
@@ -28,14 +28,14 @@ func main() {
 
 	log := logger.New(cfg.LogLevel, cfg.LogJSON)
 	log.Info().
-		Str("backend_url", cfg.BackendURL).
+		Str("data_platform_url", cfg.DataPlatformURL).
 		Str("http_port", cfg.HTTPPort).
 		Dur("drain_timeout", cfg.DrainTimeout).
-		Msg("cron-runner starting")
+		Msg("clock starting")
 
 	client := pipeline.NewClient(cfg, log)
-	rep := reporter.New(cfg.BackendURL, cfg.PipelineAuth, log)
-	// The heartbeat: an outside monitor hears from cron-runner after job
+	rep := reporter.New(cfg.DataPlatformURL, cfg.PipelineAuth, log)
+	// The heartbeat: an outside monitor hears from the clock after job
 	// successes, and tells the owner when it stops hearing.
 	if cfg.HeartbeatURL != "" {
 		if err := rep.SetHeartbeat(cfg.HeartbeatURL); err != nil {
@@ -43,12 +43,12 @@ func main() {
 			log.Error().Str("event", "heartbeat_off").Err(err).Msg("HEARTBEAT_URL refused: the heartbeat is off")
 		}
 	} else {
-		log.Info().Str("event", "heartbeat_off").Msg("HEARTBEAT_URL is not set: no outside monitor hears from cron-runner")
+		log.Info().Str("event", "heartbeat_off").Msg("HEARTBEAT_URL is not set: no outside monitor hears from the clock")
 	}
 
 	sched := scheduler.New(log)
 	// The features service (the pricing engine): its rerun job runs only when
-	// cron-runner knows where it is.
+	// the clock knows where it is.
 	var features *pipeline.Client
 	if cfg.FeaturesURL != "" {
 		features = client.WithTarget(cfg.FeaturesURL, cfg.FeaturesToken)
@@ -57,7 +57,7 @@ func main() {
 	}
 	// The backend API: the scheduled pickups, Dime's check-ins, asks and events,
 	// the late-scratch swap and the question retention sweep run only when
-	// cron-runner knows where it is (the same pipeline token).
+	// the clock knows where it is (the same pipeline token).
 	var api *pipeline.Client
 	if cfg.APIURL != "" {
 		api = client.WithTarget(cfg.APIURL, cfg.PipelineAuth)

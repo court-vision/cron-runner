@@ -6,33 +6,33 @@ import (
 	"testing"
 	"time"
 
-	"cron-runner/internal/config"
-	"cron-runner/internal/pipeline"
-	"cron-runner/internal/reporter"
-	"cron-runner/internal/scheduler"
-	"cron-runner/internal/task"
+	"gofer/internal/config"
+	"gofer/internal/pipeline"
+	"gofer/internal/reporter"
+	"gofer/internal/scheduler"
+	"gofer/internal/task"
 
 	"github.com/go-co-op/gocron/v2"
 	"github.com/rs/zerolog"
 )
 
-// testRegistry builds the registry the same way main.go does, with a client
+// testRegistry builds the registry the same way cmd/clock does, with a client
 // that never leaves the process (nothing is triggered — only definitions are
 // inspected).
 func testRegistry(t *testing.T) []scheduler.JobDef {
 	t.Helper()
 	log := zerolog.New(io.Discard)
 	cfg := &config.Config{
-		BackendURL:     "http://data.test",
-		PipelineAuth:   "test-token",
-		MaxRetries:     0,
-		InitialBackoff: time.Millisecond,
-		MaxBackoff:     time.Millisecond,
-		BackoffFactor:  1,
-		RequestTimeout: time.Second,
+		DataPlatformURL: "http://data.test",
+		PipelineAuth:    "test-token",
+		MaxRetries:      0,
+		InitialBackoff:  time.Millisecond,
+		MaxBackoff:      time.Millisecond,
+		BackoffFactor:   1,
+		RequestTimeout:  time.Second,
 	}
 	client := pipeline.NewClient(cfg, log)
-	rep := reporter.New(cfg.BackendURL, cfg.PipelineAuth, log)
+	rep := reporter.New(cfg.DataPlatformURL, cfg.PipelineAuth, log)
 	return RegisterAll(client, Targets{
 		Features: client.WithTarget("http://features.test/", "features-token"),
 		API:      client.WithTarget("http://api.test/", "test-token"),
@@ -61,7 +61,7 @@ var expected = []struct {
 	{"daily-rankings", "CRON_TZ=America/New_York 15 3 * * *", false, true, 5 * time.Minute, "/v1/internal/pipelines/daily-rankings"},
 	{"news-claims", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/news-claims"},
 	{"analyst", "30 10,15 * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/analyst?if_due=true"},
-	{"data-quality", "CRON_TZ=America/New_York 0 7 * * *", false, true, 3 * time.Minute, "/v1/internal/quality/run?triggered_by=cron-runner"},
+	{"data-quality", "CRON_TZ=America/New_York 0 7 * * *", false, true, 3 * time.Minute, "/v1/internal/quality/run?triggered_by=gofer"},
 	{"scheduled-pickups", "", false, true, 3 * time.Minute, "/v1/internal/jobs/pickups/run"},
 	{"dime-checkins", "", false, true, 2 * time.Minute, "/v1/internal/jobs/checkins/run"},
 	{"dime-asks", "", false, true, 2 * time.Minute, "/v1/internal/jobs/asks/run"},
@@ -308,9 +308,9 @@ var apiJobs = []string{"scheduled-pickups", "dime-checkins", "dime-asks", "quest
 // left out, and every other job is as before.
 func TestRegisterAllWithoutTargets(t *testing.T) {
 	log := zerolog.New(io.Discard)
-	cfg := &config.Config{BackendURL: "http://data.test", RequestTimeout: time.Second}
+	cfg := &config.Config{DataPlatformURL: "http://data.test", RequestTimeout: time.Second}
 	client := pipeline.NewClient(cfg, log)
-	rep := reporter.New(cfg.BackendURL, "", log)
+	rep := reporter.New(cfg.DataPlatformURL, "", log)
 	for _, c := range []struct {
 		targets Targets
 		absent  []string
@@ -334,12 +334,12 @@ func TestRegisterAllWithoutTargets(t *testing.T) {
 }
 
 // TestOnlyLiveStatsFeedsTheWire: each live-stats answer goes to the live wire
-// when cron-runner has one, and no other job's does.
+// when the clock has one, and no other job's does.
 func TestOnlyLiveStatsFeedsTheWire(t *testing.T) {
 	log := zerolog.New(io.Discard)
-	cfg := &config.Config{BackendURL: "http://data.test", PipelineAuth: "test-token", RequestTimeout: time.Second}
+	cfg := &config.Config{DataPlatformURL: "http://data.test", PipelineAuth: "test-token", RequestTimeout: time.Second}
 	client := pipeline.NewClient(cfg, log)
-	rep := reporter.New(cfg.BackendURL, cfg.PipelineAuth, log)
+	rep := reporter.New(cfg.DataPlatformURL, cfg.PipelineAuth, log)
 
 	var got []string
 	defs := RegisterAll(client, Targets{Wire: func(a string) { got = append(got, a) }}, rep, log)

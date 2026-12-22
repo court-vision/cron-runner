@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"cron-runner/internal/config"
+	"gofer/internal/config"
 
 	"github.com/rs/zerolog"
 )
@@ -21,7 +21,7 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func newTestClient(baseURL string, transport http.RoundTripper) *Client {
 	cfg := &config.Config{
-		BackendURL:          baseURL,
+		DataPlatformURL:     baseURL,
 		PipelineAuth:        "test-token",
 		MaxRetries:          0,
 		InitialBackoff:      time.Millisecond,

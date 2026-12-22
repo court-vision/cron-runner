@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"cron-runner/internal/pipeline"
-	"cron-runner/internal/reporter"
+	"gofer/internal/pipeline"
+	"gofer/internal/reporter"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -20,7 +20,7 @@ import (
 //
 // Every run gets a fresh correlation id. It travels to the data-platform as
 // X-Correlation-ID (echoed on its http_request log line) and is logged here on
-// trigger_succeeded / trigger_failed, so one id joins a cron-runner run to the
+// trigger_succeeded / trigger_failed, so one id joins a clock run to the
 // request it produced downstream.
 type TriggerTask struct {
 	Client   *pipeline.Client
