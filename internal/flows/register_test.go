@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/court-vision/archetype/go/backend"
+	"github.com/court-vision/typestry/go/backend"
 	"github.com/rs/zerolog"
 )
 

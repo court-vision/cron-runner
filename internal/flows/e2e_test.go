@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/court-vision/archetype/go/backend"
+	"github.com/court-vision/typestry/go/backend"
 	"github.com/mr-tron/base58"
 	"github.com/restatedev/sdk-go/server"
 	"github.com/rs/zerolog"
