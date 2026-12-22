@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"cron-runner/internal/config"
-	"cron-runner/internal/pipeline"
+	"gofer/internal/config"
+	"gofer/internal/pipeline"
 
 	"github.com/rs/zerolog"
 )
@@ -37,7 +37,7 @@ func TestEventRunSendsItsEventsOnEveryAttempt(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	cfg := &config.Config{
-		BackendURL: srv.URL, PipelineAuth: "t", MaxRetries: 2,
+		DataPlatformURL: srv.URL, PipelineAuth: "t", MaxRetries: 2,
 		InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond, BackoffFactor: 1, RequestTimeout: time.Second,
 	}
 	tt := &TriggerTask{Client: pipeline.NewClient(cfg, zerolog.New(io.Discard)), Endpoint: "/x", Log: zerolog.New(io.Discard)}

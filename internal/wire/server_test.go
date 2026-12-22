@@ -289,7 +289,7 @@ func TestOtherPagesAndTooManyStreamsAreRefused(t *testing.T) {
 	}
 }
 
-func TestOnlyCronRunnerSendsSheets(t *testing.T) {
+func TestOnlyTheClockSendsSheets(t *testing.T) {
 	w := newWire(t, nil)
 	for _, auth := range []string{"", "Bearer nope", token} {
 		if code, _ := w.post(t, auth, night); code != http.StatusUnauthorized {

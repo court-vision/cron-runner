@@ -1,5 +1,5 @@
 // Command live-wire is the live wire: it streams live stats to the browsers
-// that have the app open, as server-sent events. cron-runner sends it each live
+// that have the app open, as server-sent events. The clock sends it each live
 // run's sheet (POST /v1/sheet) and it sends every open stream what changed. It
 // holds no data of its own beyond the night's last sheet, reads no database and
 // polls nothing. See internal/wire.
@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"cron-runner/internal/logger"
-	"cron-runner/internal/wire"
+	"gofer/internal/logger"
+	"gofer/internal/wire"
 )
 
 func main() {

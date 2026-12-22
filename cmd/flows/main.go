@@ -15,8 +15,8 @@ import (
 	"syscall"
 	"time"
 
-	"cron-runner/internal/flows"
-	"cron-runner/internal/logger"
+	"gofer/internal/flows"
+	"gofer/internal/logger"
 
 	"github.com/restatedev/sdk-go/server"
 )

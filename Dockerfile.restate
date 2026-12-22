@@ -7,10 +7,10 @@
 # Upgrades are rare and pinned: bump the tag here and RESTATE_VERSION in
 # .github/workflows/ci.yml together (CI checks they match), read Restate's
 # release notes first, and deploy on a quiet hour.
-# restate-keygen makes Restate's request identity key on its first boot (see restate-entrypoint.sh).
+# restate-keygen makes Restate's request identity key on its first boot (see restate/entrypoint.sh).
 FROM golang:1.25-alpine AS keygen
 WORKDIR /src
-COPY cmd/restate-keygen/main.go ./
+COPY restate/keygen/main.go ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /restate-keygen main.go
 
 FROM docker.io/restatedev/restate:1.8.2
@@ -41,8 +41,8 @@ ENV RESTATE_BASE_DIR=/restate-data \
     RESTATE_LOG_FORMAT=json
 
 # Request identity: Restate signs what it sends to flows with a key made on its
-# volume at the first boot (restate-entrypoint.sh); flows checks the signature.
+# volume at the first boot (restate/entrypoint.sh); flows checks the signature.
 COPY --from=keygen /restate-keygen /usr/local/bin/restate-keygen
-COPY restate-entrypoint.sh /usr/local/bin/restate-entrypoint.sh
+COPY restate/entrypoint.sh /usr/local/bin/restate-entrypoint.sh
 RUN chmod 755 /usr/local/bin/restate-entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/restate-entrypoint.sh"]

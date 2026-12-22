@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"cron-runner/internal/task"
+	"gofer/internal/task"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )

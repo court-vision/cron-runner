@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"cron-runner/internal/config"
-	"cron-runner/internal/pipeline"
+	"gofer/internal/config"
+	"gofer/internal/pipeline"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -68,13 +68,13 @@ func TestRunCorrelationID(t *testing.T) {
 	var logs bytes.Buffer
 	log := zerolog.New(&logs)
 	cfg := &config.Config{
-		BackendURL:     srv.URL,
-		PipelineAuth:   "test-token",
-		MaxRetries:     0,
-		InitialBackoff: time.Millisecond,
-		MaxBackoff:     time.Millisecond,
-		BackoffFactor:  1,
-		RequestTimeout: time.Second,
+		DataPlatformURL: srv.URL,
+		PipelineAuth:    "test-token",
+		MaxRetries:      0,
+		InitialBackoff:  time.Millisecond,
+		MaxBackoff:      time.Millisecond,
+		BackoffFactor:   1,
+		RequestTimeout:  time.Second,
 	}
 	tt := &TriggerTask{
 		Client:   pipeline.NewClient(cfg, log),
@@ -153,13 +153,13 @@ func TestRunCheckStatus(t *testing.T) {
 
 	log := zerolog.New(io.Discard)
 	cfg := &config.Config{
-		BackendURL:     srv.URL,
-		PipelineAuth:   "test-token",
-		MaxRetries:     0,
-		InitialBackoff: time.Millisecond,
-		MaxBackoff:     time.Millisecond,
-		BackoffFactor:  1,
-		RequestTimeout: time.Second,
+		DataPlatformURL: srv.URL,
+		PipelineAuth:    "test-token",
+		MaxRetries:      0,
+		InitialBackoff:  time.Millisecond,
+		MaxBackoff:      time.Millisecond,
+		BackoffFactor:   1,
+		RequestTimeout:  time.Second,
 	}
 	tt := &TriggerTask{Client: pipeline.NewClient(cfg, log), Endpoint: "/v1/internal/pipelines/news", Log: log}
 
@@ -182,7 +182,7 @@ func TestRunCheckStatus(t *testing.T) {
 }
 
 func TestWithRequestTimeoutLeavesTheOriginal(t *testing.T) {
-	cfg := &config.Config{BackendURL: "http://data.test", RequestTimeout: 30 * time.Second}
+	cfg := &config.Config{DataPlatformURL: "http://data.test", RequestTimeout: 30 * time.Second}
 	base := pipeline.NewClient(cfg, zerolog.New(io.Discard))
 	long := base.WithRequestTimeout(4 * time.Minute)
 	if base.RequestTimeout() != 30*time.Second || long.RequestTimeout() != 4*time.Minute {
@@ -210,13 +210,13 @@ func TestRunThen(t *testing.T) {
 
 	log := zerolog.New(io.Discard)
 	cfg := &config.Config{
-		BackendURL:     srv.URL,
-		PipelineAuth:   "test-token",
-		MaxRetries:     0,
-		InitialBackoff: time.Millisecond,
-		MaxBackoff:     time.Millisecond,
-		BackoffFactor:  1,
-		RequestTimeout: time.Second,
+		DataPlatformURL: srv.URL,
+		PipelineAuth:    "test-token",
+		MaxRetries:      0,
+		InitialBackoff:  time.Millisecond,
+		MaxBackoff:      time.Millisecond,
+		BackoffFactor:   1,
+		RequestTimeout:  time.Second,
 	}
 	var got []string
 	tt := &TriggerTask{
@@ -263,7 +263,7 @@ func TestAQuietAnswerRestsTheJob(t *testing.T) {
 
 	log := zerolog.New(io.Discard)
 	cfg := &config.Config{
-		BackendURL: srv.URL, PipelineAuth: "test-token", MaxRetries: 0,
+		DataPlatformURL: srv.URL, PipelineAuth: "test-token", MaxRetries: 0,
 		InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond, BackoffFactor: 1,
 		RequestTimeout: time.Second,
 	}
@@ -322,7 +322,7 @@ func TestNoQuietReaderNeverRests(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	log := zerolog.New(io.Discard)
-	cfg := &config.Config{BackendURL: srv.URL, PipelineAuth: "t", RequestTimeout: time.Second,
+	cfg := &config.Config{DataPlatformURL: srv.URL, PipelineAuth: "t", RequestTimeout: time.Second,
 		InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond, BackoffFactor: 1}
 	tt := &TriggerTask{Client: pipeline.NewClient(cfg, log), Endpoint: "/v1/internal/pipelines/pre-game", Log: log}
 	if err := tt.Run(context.Background()); err != nil {

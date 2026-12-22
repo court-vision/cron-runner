@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"cron-runner/internal/pipeline"
+	"gofer/internal/pipeline"
 
 	"github.com/rs/zerolog"
 )

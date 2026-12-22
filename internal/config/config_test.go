@@ -3,7 +3,7 @@ package config
 import "testing"
 
 func TestLoadHTTPPortFallsBackToPORT(t *testing.T) {
-	t.Setenv("BACKEND_URL", "http://data.test")
+	t.Setenv("DATA_PLATFORM_URL", "http://data.test")
 	t.Setenv("PIPELINE_API_TOKEN", "test-token")
 
 	cases := []struct {

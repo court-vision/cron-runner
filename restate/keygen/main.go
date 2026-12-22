@@ -1,7 +1,7 @@
 // Command restate-keygen makes Restate's request identity key: an ed25519
 // private key, PKCS#8 PEM, written to the path given with mode 0600, unless a
 // key is already there. Restate's image runs it at startup
-// (restate-entrypoint.sh), so the key is made on Restate's volume and never
+// (restate/entrypoint.sh), so the key is made on Restate's volume and never
 // leaves it; Restate logs the public half (kid: publickeyv1_...), which is what
 // the flows service checks requests against (RESTATE_IDENTITY_KEYS).
 package main

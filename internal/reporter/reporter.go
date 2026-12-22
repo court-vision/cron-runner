@@ -81,7 +81,7 @@ func New(baseURL, token string, log zerolog.Logger) *Reporter {
 // SetHeartbeat turns on the heartbeat: after a clock run's success report
 // reaches the data-platform, raw gets a GET, at most once a minute. An outside
 // uptime monitor (Better Stack, Healthchecks) that hears nothing for a few
-// minutes tells the owner: cron-runner is down or hung, its clocks stopped, or
+// minutes tells the owner: the clock is down or hung, its clocks stopped, or
 // the data-platform can't take its reports. That is the one failure nothing
 // inside Railway can report, since the alerts come from these runs. Event runs
 // don't ping, so the listener alone can't keep the monitor quiet while the

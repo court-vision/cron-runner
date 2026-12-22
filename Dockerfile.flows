@@ -13,7 +13,7 @@ COPY internal/ ./internal/
 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o flows ./cmd/flows
 
-# CA certificates, as the main Dockerfile has them (the backend is reached over
+# CA certificates, as Dockerfile.clock has them (the backend is reached over
 # plain HTTP on the private network, but an https BACKEND_INTERNAL_URL would work).
 FROM alpine:latest AS certs
 RUN apk --no-cache add ca-certificates

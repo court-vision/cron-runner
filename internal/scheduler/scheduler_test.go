@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"cron-runner/internal/task"
+	"gofer/internal/task"
 
 	"github.com/rs/zerolog"
 )

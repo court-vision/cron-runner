@@ -1,6 +1,5 @@
 # The live wire (cmd/live-wire): its own Railway service, built from this repo
-# with RAILWAY_DOCKERFILE_PATH=Dockerfile.wire. cron-runner's own image is the
-# Dockerfile beside this one.
+# with RAILWAY_DOCKERFILE_PATH=Dockerfile.live-wire.
 FROM golang:1.25-alpine AS builder
 
 WORKDIR /app

@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"cron-runner/internal/scheduler"
+	"gofer/internal/scheduler"
 
 	"github.com/rs/zerolog"
 )

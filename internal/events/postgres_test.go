@@ -14,12 +14,12 @@ import (
 
 // TestListenerAgainstPostgres runs the listener on a real database that has the
 // backend's migrations applied (0066: ops.events and ops.emit_event). Set
-// CRON_RUNNER_TEST_DATABASE_URL to run it; it is skipped otherwise. It
+// GOFER_TEST_DATABASE_URL to run it; it is skipped otherwise. It
 // truncates ops.events and ops.events_handled.
 func TestListenerAgainstPostgres(t *testing.T) {
-	url := os.Getenv("CRON_RUNNER_TEST_DATABASE_URL")
+	url := os.Getenv("GOFER_TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("CRON_RUNNER_TEST_DATABASE_URL not set")
+		t.Skip("GOFER_TEST_DATABASE_URL not set")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -107,11 +107,11 @@ func waitFor(t *testing.T, ok func() bool, what string) {
 
 // TestDueEventsAgainstPostgres runs the store's due-event reads on a real
 // database with backend migration 0069 applied (ops.emit_due, ops.cancel_due).
-// Set CRON_RUNNER_TEST_DATABASE_URL to run it. It truncates ops.events.
+// Set GOFER_TEST_DATABASE_URL to run it. It truncates ops.events.
 func TestDueEventsAgainstPostgres(t *testing.T) {
-	url := os.Getenv("CRON_RUNNER_TEST_DATABASE_URL")
+	url := os.Getenv("GOFER_TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("CRON_RUNNER_TEST_DATABASE_URL not set")
+		t.Skip("GOFER_TEST_DATABASE_URL not set")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

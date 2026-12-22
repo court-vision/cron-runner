@@ -18,7 +18,7 @@ import (
 // Railway's private network, a few milliseconds when well).
 const forwardTimeout = 5 * time.Second
 
-// Forwarder runs in cron-runner: it takes each live-stats answer, keeps the
+// Forwarder runs in the clock: it takes each live-stats answer, keeps the
 // sheet it carries, and sends it on to the wire. The live-stats job never
 // waits for the wire: Offer only holds the sheet, and Run sends it. When the
 // wire is slow or down, a newer sheet replaces one not yet sent, and the next

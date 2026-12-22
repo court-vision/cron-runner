@@ -7,16 +7,17 @@ import (
 	"time"
 )
 
-// Config holds all configuration for the cron-runner service.
+// Config holds all configuration for the clock service (cmd/clock).
 // Job-specific settings (endpoints, loop intervals, etc.) are hardcoded in
 // internal/jobs/registry.go — only global service settings live here.
 type Config struct {
-	// Backend connection
-	BackendURL   string
-	PipelineAuth string
+	// The data platform: every pipeline job posts to it, and every run is
+	// reported to it. (Named BACKEND_URL until 2026-12.)
+	DataPlatformURL string
+	PipelineAuth    string
 
 	// DatabaseURL is Postgres, for the events listener (LISTEN cv_events and
-	// ops.events). Optional: without it cron-runner runs its clocks only, and
+	// ops.events). Optional: without it the clock runs its schedules only, and
 	// jobs that also take events run on their clock ticks alone.
 	DatabaseURL string
 
@@ -26,10 +27,10 @@ type Config struct {
 	FeaturesURL   string
 	FeaturesToken string
 
-	// The backend API (BACKEND_URL above is the data platform, by history), for
-	// the jobs that call it: the scheduled pickups, Dime's check-ins, asks and
-	// events, the late-scratch swap and the question retention sweep. The data
-	// platform's name for it, BACKEND_INTERNAL_URL, and the same pipeline token.
+	// The backend API, for the jobs that call it: the scheduled pickups, Dime's
+	// check-ins, asks and events, the late-scratch swap and the question
+	// retention sweep. The data platform's name for it, BACKEND_INTERNAL_URL, and
+	// the same pipeline token.
 	// Optional: without it those jobs are not registered (their events wait in
 	// ops.events), and nothing makes the pickups or starts Dime's turns.
 	APIURL string
@@ -42,7 +43,7 @@ type Config struct {
 
 	// HeartbeatURL is an outside uptime monitor's heartbeat (Better Stack,
 	// Healthchecks): pinged after job successes, at most once a minute, so the
-	// monitor tells the owner when cron-runner stops. Optional: unset, off.
+	// monitor tells the owner when the clock stops. Optional: unset, off.
 	HeartbeatURL string
 
 	// Retry settings (used by pipeline client for all requests)
@@ -74,7 +75,7 @@ type Config struct {
 // Load reads configuration from environment variables with sensible defaults.
 func Load() (*Config, error) {
 	cfg := &Config{
-		BackendURL:          getEnvOrDefault("BACKEND_URL", "https://data.courtvision.dev"),
+		DataPlatformURL:     getEnvOrDefault("DATA_PLATFORM_URL", "https://data.courtvision.dev"),
 		PipelineAuth:        os.Getenv("PIPELINE_API_TOKEN"),
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		FeaturesURL:         os.Getenv("FEATURES_SERVER_ENDPOINT"),
@@ -106,8 +107,8 @@ func Load() (*Config, error) {
 
 // Validate checks that required configuration is present.
 func (c *Config) Validate() error {
-	if c.BackendURL == "" {
-		return errors.New("BACKEND_URL environment variable is required")
+	if c.DataPlatformURL == "" {
+		return errors.New("DATA_PLATFORM_URL environment variable is required")
 	}
 	if c.PipelineAuth == "" {
 		return errors.New("PIPELINE_API_TOKEN environment variable is required")

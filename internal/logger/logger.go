@@ -7,9 +7,9 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// New creates a configured zerolog logger for cron-runner.
+// New creates a configured zerolog logger for the clock.
 func New(level string, jsonFormat bool) zerolog.Logger {
-	return Named("cron-runner", level, jsonFormat)
+	return Named("clock", level, jsonFormat)
 }
 
 // Named creates a configured zerolog logger whose lines carry service=name

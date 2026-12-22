@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"cron-runner/internal/config"
-	"cron-runner/internal/retry"
+	"gofer/internal/config"
+	"gofer/internal/retry"
 
 	"github.com/rs/zerolog"
 )
@@ -37,7 +37,7 @@ type PollConfig struct {
 func NewClient(cfg *config.Config, log zerolog.Logger) *Client {
 	return &Client{
 		httpClient: &http.Client{Timeout: cfg.RequestTimeout},
-		baseURL:    cfg.BackendURL,
+		baseURL:    cfg.DataPlatformURL,
 		authToken:  cfg.PipelineAuth,
 		retryCfg: retry.Config{
 			MaxRetries:     cfg.MaxRetries,
