@@ -15,22 +15,31 @@ import (
 )
 
 func answer(sheet string) string {
-	return `{"status":"success","message":"ok","data":{"all_games_complete":false,"games_found":2,"sheet":` + sheet + `}}`
+	return `{"status":"success","message":"ok","data":{"pipeline_name":"live_game_stats","status":"success","games_total":2,"sheet":` + sheet + `}}`
 }
 
-func TestSheetOf(t *testing.T) {
-	if s := SheetOf(answer(`{"game_date":"2026-12-11","games":[],"lines":[]}`)); string(s) != `{"game_date":"2026-12-11","games":[],"lines":[]}` {
-		t.Errorf("a sheet: %s", s)
-	}
+// on is an empty night's sheet, as the wire gets it.
+func on(date string) string {
+	return `{"game_date":"` + date + `","written_at":null,"games":[],"lines":[]}`
+}
+
+func TestAnAnswerWithoutASheetOffersNothing(t *testing.T) {
+	var logs bytes.Buffer
+	f := NewForwarder("http://wire", token, zerolog.New(&logs))
 	for _, a := range []string{
 		answer("null"),
-		`{"status":"success","data":{"skipped":true,"reason":"pre_tip"}}`,
+		`{"status":"success","message":"Games haven't started yet.","data":{"pipeline_name":"live_game_stats","status":"skipped","quiet":true}}`,
 		`{"status":"success","data":null}`,
-		`not json`,
-		``,
 	} {
-		if s := SheetOf(a); s != nil {
-			t.Errorf("SheetOf(%q) = %s", a, s)
+		if f.Offer(a); f.pending != nil || logs.Len() != 0 {
+			t.Errorf("Offer(%q) holds %+v, logged %s", a, f.pending, &logs)
+		}
+	}
+	// One that can't be read says so: its sheet is lost.
+	for _, a := range []string{`not json`, ``, answer(`{"game_date":20261211}`)} {
+		logs.Reset()
+		if f.Offer(a); f.pending != nil || !strings.Contains(logs.String(), "live_wire_answer_unread") {
+			t.Errorf("Offer(%q) holds %+v, logged %s", a, f.pending, &logs)
 		}
 	}
 }
@@ -64,18 +73,18 @@ func TestTheForwarderSendsTheLatestSheet(t *testing.T) {
 	defer cancel()
 	go f.Run(ctx)
 
-	f.Offer(answer(`{"n":1}`))
+	f.Offer(answer(on("2026-12-11")))
 	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 1 })
 	// While the wire holds the first, two more runs answer: only the newer goes.
-	f.Offer(answer(`{"n":2}`))
-	f.Offer(`{"status":"success","data":{"skipped":true}}`) // a skip holds no sheet and changes nothing
-	f.Offer(answer(`{"n":3}`))
+	f.Offer(answer(on("2026-12-12")))
+	f.Offer(`{"status":"success","data":{"status":"skipped"}}`) // a skip holds no sheet and changes nothing
+	f.Offer(answer(on("2026-12-13")))
 	close(release)
 	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 2 })
 	time.Sleep(50 * time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Join(got, " ") != `{"n":1} {"n":3}` {
+	if strings.Join(got, " ") != on("2026-12-11")+" "+on("2026-12-13") {
 		t.Fatalf("sent %q", got)
 	}
 }
@@ -102,7 +111,7 @@ func TestAWireDownIsLoggedNotQueued(t *testing.T) {
 	defer cancel()
 	go f.Run(ctx)
 
-	f.Offer(answer(`{"n":1}`))
+	f.Offer(answer(on("2026-12-11")))
 	waitFor(t, func() bool { return strings.Contains(logs.String(), "live_wire_forward_failed") })
 	if !strings.Contains(logs.String(), "wire answered 503") || !strings.Contains(logs.String(), `"failures":1`) {
 		t.Fatalf("failure log: %s", logs.String())
@@ -110,7 +119,7 @@ func TestAWireDownIsLoggedNotQueued(t *testing.T) {
 	mu.Lock()
 	down = false
 	mu.Unlock()
-	f.Offer(answer(`{"n":2}`))
+	f.Offer(answer(on("2026-12-12")))
 	waitFor(t, func() bool { return strings.Contains(logs.String(), "live_wire_forward_back") })
 	mu.Lock()
 	defer mu.Unlock()

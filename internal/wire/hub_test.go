@@ -1,29 +1,32 @@
 package wire
 
 import (
-	"bytes"
-	"encoding/json"
 	"strings"
 	"testing"
-)
 
-func compact(t *testing.T, body string) []byte {
-	t.Helper()
-	var b bytes.Buffer
-	if err := json.Compact(&b, []byte(body)); err != nil {
-		t.Fatal(err)
-	}
-	return b.Bytes()
-}
+	"github.com/court-vision/typestry/go/dataplatform"
+)
 
 func publish(t *testing.T, h *Hub, body string) Published {
 	t.Helper()
-	c := compact(t, body)
-	s, err := ParseSheet(c)
-	if err != nil {
-		t.Fatal(err)
+	return h.Publish(mustSheet(t, body))
+}
+
+// data is the sheet an event frame carries, or t fails: every event carries one.
+func data(t *testing.T, frame string) dataplatform.LiveSheet {
+	t.Helper()
+	_, body, _ := strings.Cut(frame, "\ndata: ")
+	return *mustSheet(t, body)
+}
+
+// finalOf checks a frame against the final event of the night's first game.
+func finalOf(t *testing.T, id, frame string) {
+	t.Helper()
+	s := data(t, frame)
+	if !strings.HasPrefix(frame, "id: "+id+"\nevent: final\n") || !strings.HasSuffix(frame, `"lines":[]}`+"\n\n") ||
+		s.GameDate != "2026-12-11" || len(s.Games) != 1 || s.Games[0].GameID != "0022600400" || s.Games[0].GameStatus != Final {
+		t.Fatalf("final frame: %q", frame)
 	}
-	return h.Publish(s, c)
 }
 
 // queued is every frame waiting on st.
@@ -90,9 +93,7 @@ func TestARunSendsWhatChangedAndThenTheFinals(t *testing.T) {
 		strings.Contains(frames[0], "De'Aaron Fox") || !strings.Contains(frames[0], `"games":[{`) {
 		t.Fatalf("lines frame: %q", frames[0])
 	}
-	if frames[1] != "id: 3\nevent: final\ndata: {\"game_date\":\"2026-12-11\",\"game_id\":\"0022600400\"}\n\n" {
-		t.Fatalf("final frame: %q", frames[1])
-	}
+	finalOf(t, "3", frames[1])
 	if p.Bytes != len(frames[0])+len(frames[1]) {
 		t.Fatalf("bytes %d, frames %d", p.Bytes, len(frames[0])+len(frames[1]))
 	}
@@ -160,21 +161,17 @@ func TestASnapshotRunStillSendsItsFinals(t *testing.T) {
 
 	// The game ends and, in the same run, the not-yet-tipped game's row goes.
 	final := strings.Replace(night, `"period": 3, "game_clock": "PT08M12.00S", "game_status": 2,`, `"period": 4, "game_clock": "", "game_status": 3,`, 1)
-	s, err := ParseSheet(compact(t, final))
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := mustSheet(t, final)
 	s.Games = s.Games[:1]
-	body, _ := json.Marshal(s)
-	p := h.Publish(s, body)
+	p := h.Publish(s)
 	if p.Kind() != "snapshot" || len(p.Change.Finals) != 1 {
 		t.Fatalf("snapshot with a final: %+v", p)
 	}
 	frames := queued(st)
-	if len(frames) != 2 || !strings.HasPrefix(frames[0], "id: 2\nevent: snapshot\n") ||
-		frames[1] != "id: 3\nevent: final\ndata: {\"game_date\":\"2026-12-11\",\"game_id\":\"0022600400\"}\n\n" {
+	if len(frames) != 2 || !strings.HasPrefix(frames[0], "id: 2\nevent: snapshot\n") {
 		t.Fatalf("want the snapshot then the final, got %q", frames)
 	}
+	finalOf(t, "3", frames[1])
 	if p.Bytes != len(frames[0])+len(frames[1]) {
 		t.Fatalf("bytes %d, frames %d", p.Bytes, len(frames[0])+len(frames[1]))
 	}

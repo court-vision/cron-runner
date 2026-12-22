@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -136,9 +135,8 @@ func TestTheStreamFromConnectToFinal(t *testing.T) {
 	if err != nil || e.name != "snapshot" || e.id != "1" {
 		t.Fatalf("then the snapshot: %+v %v", e, err)
 	}
-	var snap Sheet
-	if err := json.Unmarshal([]byte(e.data), &snap); err != nil || len(snap.Lines) != 2 || len(snap.Games) != 2 {
-		t.Fatalf("snapshot data: %v %+v", err, snap)
+	if snap := mustSheet(t, e.data); len(snap.Lines) != 2 || len(snap.Games) != 2 {
+		t.Fatalf("snapshot data: %+v", snap)
 	}
 
 	final := strings.Replace(night, `"period": 3, "game_clock": "PT08M12.00S", "game_status": 2,`, `"period": 4, "game_clock": "", "game_status": 3,`, 1)
@@ -150,7 +148,7 @@ func TestTheStreamFromConnectToFinal(t *testing.T) {
 	if e, _ := r.next(t); e.name != "lines" || !strings.Contains(e.data, `"game_status":3`) {
 		t.Fatalf("lines: %+v", e)
 	}
-	if e, _ := r.next(t); e.name != "final" || e.data != `{"game_date":"2026-12-11","game_id":"0022600400"}` {
+	if e, _ := r.next(t); e.name != "final" || len(mustSheet(t, e.data).Games) != 1 {
 		t.Fatalf("final: %+v", e)
 	}
 

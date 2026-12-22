@@ -1,7 +1,6 @@
 package wire
 
 import (
-	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -202,17 +201,12 @@ func (s *Server) sheet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sheet too large or unreadable", http.StatusRequestEntityTooLarge)
 		return
 	}
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, body); err != nil {
-		http.Error(w, "not JSON", http.StatusBadRequest)
-		return
-	}
-	sheet, err := ParseSheet(compact.Bytes())
+	sheet, err := ParseSheet(body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	p := s.hub.Publish(sheet, compact.Bytes())
+	p := s.hub.Publish(sheet)
 
 	ev := s.log.Info().
 		Str("event", "wire_published").
@@ -222,10 +216,10 @@ func (s *Server) sheet(w http.ResponseWriter, r *http.Request) {
 		Int("lines", len(sheet.Lines)).
 		Int("games_changed", len(p.Change.Games)).
 		Int("lines_changed", len(p.Change.Lines)).
-		Strs("finals", p.Change.Finals).
+		Strs("finals", p.Change.FinalIDs()).
 		Int("streams", p.Streams).
 		Int("bytes", p.Bytes).
-		Int("sheet_bytes", compact.Len())
+		Int("sheet_bytes", p.Sheet)
 	if lag, ok := lagMs(sheet.WrittenAt, s.now()); ok {
 		ev = ev.Int64("lag_ms", lag)
 	}
@@ -236,7 +230,7 @@ func (s *Server) sheet(w http.ResponseWriter, r *http.Request) {
 		"streams":       p.Streams,
 		"games_changed": len(p.Change.Games),
 		"lines_changed": len(p.Change.Lines),
-		"finals":        nonNilStrings(p.Change.Finals),
+		"finals":        p.Change.FinalIDs(),
 	})
 }
 
@@ -252,13 +246,6 @@ func lagMs(writtenAt *string, now time.Time) (int64, bool) {
 		}
 	}
 	return 0, false
-}
-
-func nonNilStrings(s []string) []string {
-	if s == nil {
-		return []string{}
-	}
-	return s
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

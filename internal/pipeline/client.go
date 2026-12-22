@@ -13,6 +13,7 @@ import (
 	"gofer/internal/config"
 	"gofer/internal/retry"
 
+	"github.com/court-vision/typestry/go/dataplatform"
 	"github.com/rs/zerolog"
 )
 
@@ -80,16 +81,12 @@ func (c *Client) BaseURL() string { return c.baseURL }
 // RequestTimeout is how long each request may run.
 func (c *Client) RequestTimeout() time.Duration { return c.httpClient.Timeout }
 
-// Quiet reads a live-stats answer ({"data": {"quiet": true, ...}}): the
-// data-platform says no game is on, so the run read nothing and the next can
-// wait. Any other body, or one that isn't that JSON, is not quiet.
+// Quiet reads a live-stats answer: the data-platform says no game is on, so
+// the run read nothing and the next can wait. Any other body, or one that isn't
+// that JSON, is not quiet.
 func Quiet(body string) bool {
-	var env struct {
-		Data struct {
-			Quiet bool `json:"quiet"`
-		} `json:"data"`
-	}
-	return json.Unmarshal([]byte(body), &env) == nil && env.Data.Quiet
+	var answer dataplatform.LiveStatsResponse
+	return json.Unmarshal([]byte(body), &answer) == nil && answer.Data.Quiet
 }
 
 // NewPrices reads a rerun's answer from the pricing engine ({"refreshed":
