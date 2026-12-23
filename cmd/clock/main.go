@@ -10,6 +10,7 @@ import (
 
 	"gofer/internal/config"
 	"gofer/internal/events"
+	"gofer/internal/ingress"
 	"gofer/internal/jobs"
 	"gofer/internal/logger"
 	"gofer/internal/pipeline"
@@ -52,7 +53,7 @@ func main() {
 	var features *pipeline.Client
 	if cfg.FeaturesURL != "" {
 		features = client.WithTarget(cfg.FeaturesURL, cfg.FeaturesToken)
-	} else {
+	} else if cfg.RestateIngressURL == "" { // the flows call it themselves
 		log.Warn().Str("event", "engine_rerun_off").Msg("FEATURES_SERVER_ENDPOINT is not set: the engine-rerun job is not registered")
 	}
 	// The backend API: Dime's check-ins and events, the late-scratch swap and
@@ -66,17 +67,31 @@ func main() {
 	}
 	// The live wire: each live-stats answer's sheet goes on to it, off the
 	// job's path (the forwarder sends; the job only hands it over).
-	wireCtx, stopWire := context.WithCancel(context.Background())
-	defer stopWire()
+	sendCtx, stopSending := context.WithCancel(context.Background())
+	defer stopSending()
 	var toWire func(string)
 	if cfg.LiveWireURL != "" && cfg.LiveWireToken != "" {
 		fwd := wire.NewForwarder(cfg.LiveWireURL, cfg.LiveWireToken, log)
-		go fwd.Run(wireCtx)
+		go fwd.Run(sendCtx)
 		toWire = fwd.Offer
 	} else {
 		log.Warn().Str("event", "live_wire_off").Msg("LIVE_WIRE_URL and LIVE_WIRE_TOKEN are not both set: live sheets are not sent to the live wire")
 	}
 	targets := jobs.Targets{Features: features, API: api, Wire: toWire}
+	// The durable flows: with Restate's address the game nights are theirs. The clock
+	// tells them where the night stands (off the job's path too) and what else the
+	// pricing engine reads has changed; without it the clock runs that work itself.
+	if cfg.RestateIngressURL != "" {
+		targets.Flows = ingress.New(cfg.RestateIngressURL, cfg.PipelineAuth)
+		nights := ingress.NewNights(targets.Flows, log)
+		go nights.Run(sendCtx)
+		targets.Nights = nights.Offer
+		log.Info().Str("event", "game_nights_in_flows").Str("restate", cfg.RestateIngressURL).
+			Msg("the game nights are the flows': their jobs are not registered here")
+	} else {
+		log.Info().Str("event", "game_nights_here").
+			Msg("RESTATE_INGRESS_URL is not set: this clock runs the game nights' jobs itself")
+	}
 	for _, def := range jobs.RegisterAll(client, targets, rep, log) {
 		if err := sched.Register(def); err != nil {
 			log.Fatal().Err(err).Str("job", def.Name).Msg("failed to register job")

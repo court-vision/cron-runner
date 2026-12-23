@@ -1,8 +1,10 @@
 package jobs
 
 import (
+	"slices"
 	"time"
 
+	"gofer/internal/ingress"
 	"gofer/internal/pipeline"
 	"gofer/internal/reporter"
 	"gofer/internal/scheduler"
@@ -37,6 +39,19 @@ import (
 // after the first notify. Polls of outside sources stay clocks; nothing in
 // another service polls our own data. See internal/events and the "One trigger
 // runner: cron-runner" plan.
+//
+// The game nights can be the durable flows' (internal/flows, on Restate), and are
+// once RESTATE_INGRESS_URL is set. The jobs post-game, daily-rankings, analyst,
+// playoffs, preseason-market, data-quality and question-retention are then not
+// registered: a night, its morning and the calendar are objects there, which hold their
+// own times. Two things still start here. Each live-stats answer says where the
+// night stands (data.night), which goes to the night's object whenever it reads
+// differently (internal/ingress), so its last final starts the post-game work and
+// each box score at its final an engine rerun. And engine-rerun becomes a poke of the
+// engine's object, on the writes no flow makes (a verdict, a note, the schedule, a
+// player's team, a stored projection), with no clock. What is said of those jobs
+// below is what they do without the variable, which is also the way back: unset it
+// and the clock runs them again, from the same tables.
 //
 //	pre-game       Daily actions and lineup alerts (auto-lineup), each on its
 //	               own team. Due events only, no clock: each team with either
@@ -265,6 +280,17 @@ var engineInputs = []string{
 	"box_scores.stored",
 }
 
+// enginePokes are the ones of them the clock pokes the engine's object with, once
+// the game nights are the flows': the writes no flow makes. The night's game logs, its
+// final box scores and the day turning reach that object from the flows themselves.
+var enginePokes = []string{
+	"verdict.changed",
+	"note.changed",
+	"schedule.changed",
+	"player_team.changed",
+	"projections.stored",
+}
+
 // preGameDue start the pre-game job: each team's next pre-game time
 // ({"teams":[id]}; data-platform sets it, backend migration 0073 sets it now on a
 // settings change), and a change to the schedule, which looks at every team.
@@ -342,6 +368,27 @@ type Targets struct {
 	// Wire gets each live-stats answer, for the live wire (internal/wire's
 	// Forwarder.Offer). Nil: the answers go nowhere.
 	Wire func(answer string)
+	// Flows is Restate's ingress, once the game nights are the flows': the jobs in
+	// theirs aren't registered, and engine-rerun pokes the engine's object there. Nil:
+	// the clock runs them all.
+	Flows *ingress.Client
+	// Nights gets each live-stats answer too, for the night's object in the flows
+	// (internal/ingress's Nights.Offer). Set with Flows.
+	Nights func(answer string)
+}
+
+// theirs are the jobs that are the flows' once Targets.Flows is set: each one's
+// work is an object's there (internal/flows), which times it itself.
+var theirs = []string{
+	"post-game", // Night
+	// Morning, the analyst its last step
+	"daily-rankings",
+	"analyst",
+	// Calendar
+	"playoffs",
+	"preseason-market",
+	"data-quality",
+	"question-retention",
 }
 
 // RegisterAll returns all scheduled job definitions.
@@ -365,10 +412,10 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	// The news tick answers once its reads are stored, which can take most of the
 	// job's four minutes: its requests get that long (not REQUEST_TIMEOUT), and a
 	// tick whose pipeline failed is reported failed though it answered 200.
-	// Each live run's answer carries the night as the run left it; the live
-	// wire streams it to browsers.
+	// Each live run's answer carries the night as the run left it: the live
+	// wire streams its sheet to browsers, and the flows hear where the night stands.
 	live := trigger("live-stats", dataplatform.TriggerLiveStatsPath())
-	live.Then = targets.Wire
+	live.Then = each(targets.Wire, targets.Nights)
 	// With no game on, the 5 s tick goes back to every 15 s (liveQuietEvery).
 	live.Quiet = pipeline.Quiet
 	live.QuietEvery = liveQuietEvery
@@ -540,7 +587,18 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		)
 	}
 
-	if targets.Features != nil {
+	switch {
+	case targets.Flows != nil:
+		defs = slices.DeleteFunc(defs, func(def scheduler.JobDef) bool { return slices.Contains(theirs, def.Name) })
+		defs = append(defs, scheduler.JobDef{
+			Name:      "engine-rerun",
+			On:        enginePokes, // the day turning is the flows' too
+			Singleton: true,
+			Timeout:   time.Minute,
+			Task: enginePoke{flows: targets.Flows, name: "engine-rerun", rep: rep,
+				log: log.With().Str("job", "engine-rerun").Logger()},
+		})
+	case targets.Features != nil:
 		rerun := trigger("engine-rerun", "/v1/rerun")
 		rerun.Client = targets.Features
 		// New prices are an event of their own: the data-platform keeps what
@@ -562,4 +620,17 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		})
 	}
 	return defs
+}
+
+// each is a call of every one of takers that is set, or nil when none is.
+func each(takers ...func(string)) func(string) {
+	takers = slices.DeleteFunc(takers, func(take func(string)) bool { return take == nil })
+	if len(takers) == 0 {
+		return nil
+	}
+	return func(answer string) {
+		for _, take := range takers {
+			take(answer)
+		}
+	}
 }

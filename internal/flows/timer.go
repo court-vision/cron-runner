@@ -21,11 +21,11 @@ const (
 const (
 	timerKey   = "timer"   // the invocation id of the pending fire
 	dueKey     = "due_at"  // when it fires, for anyone reading the object's state in the UI
-	missedKey  = "missed"  // looks in a row the backend didn't answer (cleared by one it answers)
+	missedKey  = "missed"  // looks in a row that weren't answered (cleared by one that is)
 	stoppedKey = "stopped" // an operator cancelled the running fire: nothing is timed (see the README)
 )
 
-// Retry is how the next look is timed after one the backend didn't answer: First
+// Retry is how the next look is timed after one that wasn't answered: First
 // out, doubling each time in a row up to Max. Zero means the defaults below.
 type Retry struct {
 	First time.Duration
@@ -88,8 +88,8 @@ func once[A any](ctx restate.ObjectContext, step string, call func(context.Conte
 	}, restate.WithMaxRetryAttempts(1), restate.WithName(step))
 }
 
-// next times what follows a look: at dueAt when the backend answered (nothing
-// when there is nothing left), and later when it didn't.
+// next times what follows a look: at dueAt when it was answered (nothing when
+// there is nothing left), and later when it wasn't.
 func (t timer) next(ctx restate.ObjectContext, dueAt *time.Time, err error) error {
 	if err == nil {
 		restate.Clear(ctx, missedKey)
@@ -97,8 +97,8 @@ func (t timer) next(ctx restate.ObjectContext, dueAt *time.Time, err error) erro
 	}
 	if cancelled(err) {
 		// An operator cancelled this fire in Restate's UI: leave it stopped, and say so in the
-		// state rather than show a due time nothing will keep. The rows are still waiting in the
-		// backend; the README says how they are timed again.
+		// state rather than show a due time nothing will keep. What it was for is still in the
+		// database; the README says how it is timed again.
 		restate.Clear(ctx, dueKey)
 		restate.Clear(ctx, missedKey)
 		restate.Set(ctx, stoppedKey, true)
@@ -108,8 +108,8 @@ func (t timer) next(ctx restate.ObjectContext, dueAt *time.Time, err error) erro
 	return t.missed(ctx, err)
 }
 
-// missed times the next look after one the backend didn't answer, further out
-// each time in a row.
+// missed times the next look after one that wasn't answered, further out each
+// time in a row.
 func (t timer) missed(ctx restate.ObjectContext, cause error) error {
 	n, err := restate.Get[int](ctx, missedKey)
 	if err != nil {
@@ -124,7 +124,7 @@ func (t timer) missed(ctx restate.ObjectContext, cause error) error {
 		return err
 	}
 	restate.Set(ctx, missedKey, n+1)
-	ctx.Log().Error("the backend didn't answer; trying again later", "object", t.object, "key", restate.Key(ctx),
+	ctx.Log().Error("no answer; trying again later", "object", t.object, "key", restate.Key(ctx),
 		"missed", n+1, "retry_at", at.UTC().Format(time.RFC3339), "error", cause.Error())
 	return t.arm(ctx, &at)
 }
@@ -166,32 +166,38 @@ func (t timer) arm(ctx restate.ObjectContext, dueAt *time.Time) error {
 
 // Time holds a timer for the time given, unless the object already holds one as
 // soon as that. It is how a flow that isn't the row's own passes a time on: a lane's step
-// for the pickups it stored, and the timers read back from the database when
-// the service starts (timers.go). A held timer whose time has passed doesn't
-// count: its fire came due and is gone (cancelled by hand, say), or is waiting
-// behind this very call, and then the new one takes its place.
+// for the pickups it stored, a night's last look for the morning after it, and the
+// timers read back from the database when the service starts (timers.go).
 func (t timer) Time(ctx restate.ObjectContext, due Due) (restate.Void, error) {
+	_, err := t.hold(ctx, due.DueAt)
+	return restate.Void{}, err
+}
+
+// hold is Time, and says when the timer it leaves is due. A held timer whose time
+// has passed doesn't count: its fire came due and is gone (cancelled by hand, say),
+// or is waiting behind this very call, and then the new one takes its place.
+func (t timer) hold(ctx restate.ObjectContext, dueAt time.Time) (time.Time, error) {
 	held, err := restate.Get[string](ctx, timerKey)
 	if err != nil {
-		return restate.Void{}, err
+		return dueAt, err
 	}
 	at, err := restate.Get[string](ctx, dueKey)
 	if err != nil {
-		return restate.Void{}, err
+		return dueAt, err
 	}
 	now, err := restate.Run(ctx, func(restate.RunContext) (time.Time, error) {
 		return time.Now(), nil
 	}, restate.WithName("now"))
 	if err != nil {
-		return restate.Void{}, err
+		return dueAt, err
 	}
 	if held != "" {
-		if when, err := time.Parse(time.RFC3339, at); err == nil && when.After(now) && !due.DueAt.Before(when) {
-			return restate.Void{}, nil
+		if when, err := time.Parse(time.RFC3339, at); err == nil && when.After(now) && !dueAt.Before(when) {
+			return when, nil
 		}
 	}
 	restate.Clear(ctx, stoppedKey)
-	return restate.Void{}, t.arm(ctx, &due.DueAt)
+	return dueAt, t.arm(ctx, &dueAt)
 }
 
 // Drop lets go of the timer: the row it was for has ended.

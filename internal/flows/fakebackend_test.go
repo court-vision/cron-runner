@@ -13,9 +13,10 @@ import (
 	"github.com/court-vision/typestry/go/backend"
 )
 
-// fakeBackend stands in for the backend's step routes. The pickups' three have
-// rows in memory, attempts scripted per pickup, every call counted; any other
-// route answers what a test says it does (answers).
+// fakeBackend stands in for the backend's step routes, and the data platform's and
+// the features service's. The pickups' three have rows in memory, attempts scripted
+// per pickup, every call counted; any other route answers what a test says it does
+// (answers).
 type fakeBackend struct {
 	mu      sync.Mutex
 	token   string
@@ -26,9 +27,12 @@ type fakeBackend struct {
 	release chan struct{}       // lets it go on to its next step
 
 	said map[string][]any // per path: what each call in turn is answered (the last one from then on): a
-	// message, or an HTTP code that refuses the call
+	// message, a bare answer, or an HTTP code that refuses the call
 	asked map[string][]string // per path: the bodies it was sent
 }
+
+// bare is an answer sent as it is, outside the services' envelope.
+type bare string
 
 // answers scripts a route: what each call to path is answered, in turn, the last
 // one from then on. An int refuses the call with that HTTP code.
@@ -63,6 +67,10 @@ func (f *fakeBackend) say(w http.ResponseWriter, path string, body io.Reader) bo
 		return true
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if text, ok := said[0].(bare); ok {
+		_, _ = io.WriteString(w, string(text))
+		return true
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "message": "", "data": said[0]})
 	return true
 }
@@ -80,6 +88,13 @@ type fakeRow struct {
 func newFakeBackend(token string) *fakeBackend {
 	return &fakeBackend{token: token, rows: map[string]*fakeRow{}, scripts: map[string][]string{},
 		release: make(chan struct{}), said: map[string][]any{}, asked: map[string][]string{}}
+}
+
+// store puts a pending pickup in the table, as something other than its own flow would.
+func (f *fakeBackend) store(id string, team int, due time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rows[id] = &fakeRow{ID: id, TeamID: team, AddPlayerID: wemby, Status: "pending", NotBeforeAt: due}
 }
 
 func (f *fakeBackend) isHolding(id string) bool {
