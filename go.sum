@@ -5,8 +5,8 @@ github.com/buger/jsonparser v1.1.2/go.mod h1:6RYKKt7H4d4+iWqouImQ9R2FZql3VbhNgx2
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/coreos/go-systemd/v22 v22.5.0/go.mod h1:Y58oyj3AT4RCenI/lSvhwexgC+NSVTIJ3seZv2GcEnc=
-github.com/court-vision/typestry/go v0.0.0-20261222220824-61312487a9d4 h1:YZulZa9UjgdDGoM+lHv/i1K+l1XmZv1oiFXlVQ/wIPk=
-github.com/court-vision/typestry/go v0.0.0-20261222220824-61312487a9d4/go.mod h1:AcxEgo5JK904q3CrGEbJPTJdstdiOu9YNLAwhbB12KQ=
+github.com/court-vision/typestry/go v0.0.0-20261223020421-fb50ee3f34ae h1:lJpz8uH+H4buqRbVAEccxIJTzjcpSvlrXxnPiWmD5uY=
+github.com/court-vision/typestry/go v0.0.0-20261223020421-fb50ee3f34ae/go.mod h1:AcxEgo5JK904q3CrGEbJPTJdstdiOu9YNLAwhbB12KQ=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

@@ -1,6 +1,6 @@
 package flows
 
-// The Pickup object end to end: a real Restate server calls this package's
+// The objects end to end: a real Restate server calls this package's
 // handlers, which call a fake backend (fakebackend_test.go). Restate's server
 // comes from RESTATE_SERVER_BIN (CI unpacks the npm package
 // @restatedev/restate-server-linux-x64); without it this test is skipped.
@@ -39,7 +39,7 @@ const (
 	flowsAddr = "127.0.0.1:19080"
 )
 
-func TestPickupEndToEnd(t *testing.T) {
+func TestEndToEnd(t *testing.T) {
 	bin := os.Getenv("RESTATE_SERVER_BIN")
 	if bin == "" {
 		t.Skip("no restate-server binary (set RESTATE_SERVER_BIN)")
@@ -58,6 +58,7 @@ func TestPickupEndToEnd(t *testing.T) {
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + base, "RESTATE_BASE_DIR=" + base,
 		"RESTATE_NODE_NAME=test", "RESTATE_BIND_IP=127.0.0.1", "RESTATE_DEFAULT_NUM_PARTITIONS=2",
 		"RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE=128 MiB", "RESTATE_DISABLE_TELEMETRY=true",
+		"RESTATE_DEFAULT_RETRY_POLICY__MAX_ATTEMPTS=2", // the outage test: the objects' own rule must hold instead
 		"RESTATE_WORKER__INVOKER__REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE=" + keyFile}
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
@@ -72,22 +73,48 @@ func TestPickupEndToEnd(t *testing.T) {
 		}
 	}()
 
-	pickup := Pickup{Backend: NewBackend(stub.URL, testToken), RetryFirst: time.Second, RetryMax: 2 * time.Second}
-	handler, err := server.NewRestate().Bind(pickup.Definition()).WithIdentityV1(identity).Handler()
+	steps, retry := NewBackend(stub.URL, testToken), Retry{First: time.Second, Max: 2 * time.Second}
+	handler, err := server.NewRestate().
+		Bind(Pickup{Backend: steps, Retry: retry}.Definition()).
+		Bind(Lane{Backend: steps, Retry: retry}.Definition()).
+		Bind(Ask{Backend: steps, Retry: retry}.Definition()).
+		Bind(Timers{Backend: steps, Retry: retry, Again: 2 * time.Second}.Definition()).
+		WithIdentityV1(identity).Handler()
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := HTTPServer(flowsAddr, handler) // as cmd/flows serves it
 	go func() { _ = srv.ListenAndServe() }()
-	defer srv.Close()
+	defer func() { srv.Close() }()
 	if !(Register{AdminURL: admin, SelfURL: "http://" + flowsAddr, Log: zerolog.Nop(),
-		Want:  map[string][]string{backend.PickupObject: PickupHandlers},
+		Want:  Handlers(),
 		First: 500 * time.Millisecond, Every: 500 * time.Millisecond, Attempts: 60}).Run(ctx) {
 		t.Fatal("flows never registered with Restate")
 	}
-	next := time.Now().Unix() % 100000 * 10
-	newID := func() string { next++; return fmt.Sprint(next) }
+	t.Run("Pickup", func(t *testing.T) { pickupEndToEnd(t, fake) })
+	t.Run("Lane", func(t *testing.T) { laneEndToEnd(t, fake) })
+	t.Run("Ask", func(t *testing.T) { askEndToEnd(t, fake) })
+	t.Run("Timers", func(t *testing.T) { timersEndToEnd(t, fake) })
 
+	t.Run("a timer that comes due while this service is down fires once it is back", func(t *testing.T) {
+		id := newID()
+		fake.script(id, "settle:executed")
+		call(t, id, "schedule", scheduleCmd(41, time.Second), "")
+		srv.Close()
+		time.Sleep(4 * time.Second) // past Restate's own two tries, after which it would park the call
+		srv = HTTPServer(flowsAddr, handler)
+		go func() { _ = srv.ListenAndServe() }()
+		waitUntil(t, "the pickup made", func() bool { return fake.status(id) == "executed" })
+		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
+	})
+}
+
+var lastID = time.Now().Unix() % 100000 * 10
+
+// newID is a key no other test uses.
+func newID() string { lastID++; return fmt.Sprint(lastID) }
+
+func pickupEndToEnd(t *testing.T, fake *fakeBackend) {
 	t.Run("stored then made at its time, with a retry", func(t *testing.T) {
 		id := newID()
 		fake.script(id, "defer:1", "settle:executed")
@@ -257,15 +284,19 @@ func TestPickupEndToEnd(t *testing.T) {
 		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
 	})
 
-	t.Run("fire is not reachable from outside", func(t *testing.T) {
+	t.Run("the handlers flows send each other are not reachable from outside", func(t *testing.T) {
 		id := newID()
-		resp, err := http.Post(ingress+"/Pickup/"+id+"/fire", "application/json", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode < 400 || len(fake.callsFor(id)) != 0 {
-			t.Fatalf("status %d, calls %v", resp.StatusCode, fake.callsFor(id))
+		for object, handlers := range map[string][]string{backend.PickupObject: {fireHandler, timeHandler, dropHandler},
+			backend.LaneObject: {fireHandler, timeHandler}, backend.AskObject: {fireHandler, timeHandler}, TimersObject: {fireHandler}} {
+			for _, handler := range handlers {
+				body := []byte(nil)
+				if handler == timeHandler {
+					body, _ = json.Marshal(Due{DueAt: time.Now()})
+				}
+				if status, out := sendTo(t, object, id, handler, body, "", ""); status < 400 {
+					t.Fatalf("%s.%s: %d %s", object, handler, status, out)
+				}
+			}
 		}
 	})
 }
@@ -293,12 +324,18 @@ func identityKey(t *testing.T, dir string) (string, string) {
 // call sends a command through Restate's ingress, signed as the backend signs it.
 func call(t *testing.T, id, handler string, body any, key string) backend.PickupAnswer {
 	t.Helper()
+	return callOn[backend.PickupAnswer](t, backend.PickupObject, id, handler, body, key)
+}
+
+// callOn is call for any object's command.
+func callOn[A any](t *testing.T, object, id, handler string, body any, key string) A {
+	t.Helper()
 	raw, _ := json.Marshal(body)
-	status, out := send(t, id, handler, raw, key, SignCommand(testToken, backend.PickupObject, id, handler, raw))
+	status, out := sendTo(t, object, id, handler, raw, key, SignCommand(testToken, object, id, handler, raw))
 	if status != http.StatusOK {
-		t.Fatalf("%s %s: %d %s", handler, id, status, out)
+		t.Fatalf("%s %s %s: %d %s", object, handler, id, status, out)
 	}
-	var a backend.PickupAnswer
+	var a A
 	if err := json.Unmarshal(out, &a); err != nil {
 		t.Fatalf("%s: %s", err, out)
 	}
@@ -309,8 +346,15 @@ func call(t *testing.T, id, handler string, body any, key string) backend.Pickup
 // given (none when empty), and answers the status and body.
 func send(t *testing.T, id, handler string, raw []byte, key, signature string) (int, []byte) {
 	t.Helper()
-	req, _ := http.NewRequest(http.MethodPost, ingress+"/Pickup/"+id+"/"+handler, bytes.NewReader(raw))
-	req.Header.Set("Content-Type", "application/json")
+	return sendTo(t, backend.PickupObject, id, handler, raw, key, signature)
+}
+
+func sendTo(t *testing.T, object, id, handler string, raw []byte, key, signature string) (int, []byte) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, ingress+"/"+object+"/"+id+"/"+handler, bytes.NewReader(raw))
+	if len(raw) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if key != "" {
 		req.Header.Set("idempotency-key", key)
 	}
@@ -336,7 +380,12 @@ func hasTimer(t *testing.T, id string) bool {
 // view can trail a finished command by a moment, so checks on it wait (waitUntil).
 func objectState(t *testing.T, id string) map[string]string {
 	t.Helper()
-	q, _ := json.Marshal(map[string]string{"query": "SELECT key, value_utf8 FROM state WHERE service_name = 'Pickup' " +
+	return stateOf(t, backend.PickupObject, id)
+}
+
+func stateOf(t *testing.T, object, id string) map[string]string {
+	t.Helper()
+	q, _ := json.Marshal(map[string]string{"query": "SELECT key, value_utf8 FROM state WHERE service_name = '" + object + "' " +
 		"AND service_key = '" + strings.ReplaceAll(id, "'", "") + "'"})
 	req, _ := http.NewRequest(http.MethodPost, admin+"/query", bytes.NewReader(q))
 	req.Header.Set("Content-Type", "application/json")
