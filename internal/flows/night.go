@@ -24,6 +24,7 @@ import (
 // night's memory, which the data platform writes and the object keeps.
 type Night struct {
 	DataPlatform *DataPlatform
+	Serving      Serving
 	Retry        Retry // after a look the data platform didn't answer
 }
 
@@ -104,7 +105,8 @@ func (n Night) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, er
 	if err != nil {
 		return restate.Void{}, err
 	}
-	answer, unanswered := looker{n.timer(), n.DataPlatform.LookAtNight}.look(ctx, memory)
+	answer, unanswered := looker{timer: n.timer(), call: n.DataPlatform.LookAtNight, serving: n.Serving}.
+		look(ctx, dataplatform.Look{Night: memory})
 	if err := n.timer().next(ctx, answer.DueAt, unanswered); err != nil {
 		return restate.Void{}, err
 	}

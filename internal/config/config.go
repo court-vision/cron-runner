@@ -20,7 +20,8 @@ type Config struct {
 
 	// DatabaseURL is Postgres, for the events listener (LISTEN cv_events and
 	// ops.events). Optional: without it the clock runs its schedules only, and
-	// jobs that also take events run on their clock ticks alone.
+	// jobs that also take events run on their clock ticks alone. Not used once no job
+	// takes events (SourcesInFlows).
 	DatabaseURL string
 
 	// The features service (the pricing engine), for the engine-rerun event
@@ -50,6 +51,11 @@ type Config struct {
 	// register the jobs that did that work (internal/jobs, Targets.Flows). Unset, it runs
 	// those jobs itself. So this one variable is the move to the flows and the way back.
 	RestateIngressURL string
+
+	// SourcesInFlows (SOURCES_IN_FLOWS, with RestateIngressURL): the outside sources are the
+	// flows' too. The clock then runs live-stats and sends a beat for each source, and no
+	// job here takes an event, so it has no use for DatabaseURL.
+	SourcesInFlows bool
 
 	// HeartbeatURL is an outside uptime monitor's heartbeat (Better Stack,
 	// Healthchecks): pinged after job successes, at most once a minute, so the
@@ -109,6 +115,15 @@ func Load() (*Config, error) {
 		LogJSON:             getEnvBoolOrDefault("LOG_JSON", true),
 	}
 
+	// Not true or false is a mistake, not a no: the clock would go on as it was, unnoticed.
+	if raw := os.Getenv("SOURCES_IN_FLOWS"); raw != "" {
+		on, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, fmt.Errorf("SOURCES_IN_FLOWS is not true or false: %q", raw)
+		}
+		cfg.SourcesInFlows = on
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -129,6 +144,9 @@ func (c *Config) Validate() error {
 		if u, err := url.Parse(c.RestateIngressURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("RESTATE_INGRESS_URL is not an http(s) URL: %q", c.RestateIngressURL)
 		}
+	}
+	if c.SourcesInFlows && c.RestateIngressURL == "" {
+		return errors.New("SOURCES_IN_FLOWS needs RESTATE_INGRESS_URL: the beats have nowhere to go without it")
 	}
 	return nil
 }

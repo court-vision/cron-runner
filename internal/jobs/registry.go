@@ -40,6 +40,11 @@ import (
 // another service polls our own data. See internal/events and the "One trigger
 // runner: cron-runner" plan.
 //
+// With SOURCES_IN_FLOWS set, the clock is what a clock should be: live-stats, and one
+// beat for each outside source (tick.go). Reading the source, and everything that follows
+// from what changed, is the flows'. No job takes an event then, so the listener isn't
+// opened, and nothing below but live-stats runs here.
+//
 // The game nights can be the durable flows' (internal/flows, on Restate), and are
 // once RESTATE_INGRESS_URL is set. The jobs post-game, daily-rankings, analyst,
 // playoffs, preseason-market, data-quality and question-retention are then not
@@ -255,6 +260,15 @@ import (
 //	               anywhere from 02:00 to 20:00 UTC, and only critical checks
 //	               ever alerted, to a webhook that was never set.)
 
+// The clocks of the outside sources: the job that reads one runs on it, or the beat sent
+// to the flows once they do (tick.go).
+const (
+	scheduleClock     = "0 12 * * 1"  // Mondays 12:00 UTC = 8 AM EDT / 7 AM EST
+	profilesClock     = "55 10 * * *" // 10:55 UTC, daily: who plays where, before the preseason snapshot
+	availabilityClock = "*/2 * * * *" // every even minute; a source is read only when it is due
+	newsClock         = "*/5 * * * *" // every 5 minutes
+)
+
 // newsTimeout bounds a news tick, its request included: under the 5-minute
 // schedule, so a tick never runs into the next.
 const newsTimeout = 4 * time.Minute
@@ -379,6 +393,9 @@ type Targets struct {
 	// theirs aren't registered, and engine-rerun pokes the engine's object there. Nil:
 	// the clock runs them all.
 	Flows *ingress.Client
+	// Sources (SOURCES_IN_FLOWS, with Flows): the outside sources are the flows' too, so
+	// live-stats and a beat for each source are all that is registered.
+	Sources bool
 }
 
 // theirs are the jobs that are the flows' once Targets.Flows is set: each one's
@@ -425,6 +442,18 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	live.Quiet = pipeline.Quiet
 	live.QuietEvery = liveQuietEvery
 
+	liveStats := scheduler.JobDef{
+		Name:        "live-stats",
+		Schedule:    "*/5 * 16-23,0-7 * * *",
+		WithSeconds: true,
+		Singleton:   true,
+		Task:        live,
+		Rest:        live.Resting,
+	}
+	if targets.Sources {
+		return append([]scheduler.JobDef{liveStats}, sourceBeats(targets.Flows, rep, log)...)
+	}
+
 	news := trigger("news", "/v1/internal/pipelines/news")
 	news.Client = client.WithRequestTimeout(newsTimeout)
 	news.CheckStatus = true
@@ -442,14 +471,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 			Timeout:   preGameTimeout + time.Minute,
 			Task:      preGame,
 		},
-		{
-			Name:        "live-stats",
-			Schedule:    "*/5 * 16-23,0-7 * * *",
-			WithSeconds: true,
-			Singleton:   true,
-			Task:        live,
-			Rest:        live.Resting,
-		},
+		liveStats,
 		{
 			Name:      "post-game",
 			On:        postGameLooks, // the night's final, then each look's own next time; no clock
@@ -459,7 +481,7 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		},
 		{
 			Name:      "schedule-sync",
-			Schedule:  "0 12 * * 1", // Mondays 12:00 UTC = 8 AM EDT / 7 AM EST
+			Schedule:  scheduleClock,
 			Singleton: true,
 			Timeout:   5 * time.Minute,
 			Task:      trigger("schedule-sync", "/v1/internal/pipelines/game-start-times?source=cdn"),
@@ -480,21 +502,21 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 		},
 		{
 			Name:      "player-profiles",
-			Schedule:  "55 10 * * *", // 10:55 UTC, daily: who plays where (an outside source), before the preseason snapshot
+			Schedule:  profilesClock,
 			Singleton: true,
 			Timeout:   5 * time.Minute,
 			Task:      trigger("player-profiles", "/v1/internal/pipelines/player-profiles"),
 		},
 		{
 			Name:      "availability",
-			Schedule:  "*/2 * * * *", // every even minute; the endpoint no-ops unless a source is due
+			Schedule:  availabilityClock, // the endpoint no-ops unless a source is due
 			Singleton: true,
 			Timeout:   2 * time.Minute,
 			Task:      trigger("availability", "/v1/internal/pipelines/availability"),
 		},
 		{
 			Name:      "news",
-			Schedule:  "*/5 * * * *", // every 5 minutes; the endpoint answers when the tick's reads are stored
+			Schedule:  newsClock, // the endpoint answers when the tick's reads are stored
 			Singleton: true,
 			Timeout:   newsTimeout,
 			Task:      news,

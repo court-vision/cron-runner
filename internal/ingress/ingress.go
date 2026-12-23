@@ -40,6 +40,18 @@ func SignCommand(token, object, key, handler string, body []byte) string {
 // EngineKey is the one key of the pricing engine's object: there is one league to price.
 const EngineKey = "nba"
 
+// The outside sources, by the key each has in the flows (the Source object). The clock
+// has a beat for each.
+const (
+	SourceAvailability = "availability" // who is out: the injury lists, and the box scores before a tip
+	SourceNews         = "news"         // the news feeds
+	SourceProfiles     = "profiles"     // which NBA team each player is on
+	SourceSchedule     = "schedule"     // tip times, moved and postponed games
+)
+
+// Sources are all of them.
+var Sources = []string{SourceAvailability, SourceNews, SourceProfiles, SourceSchedule}
+
 // sendTimeout bounds one message's trip: Restate answers once it has stored it,
 // a few milliseconds when well, and the handler runs afterwards.
 const sendTimeout = 5 * time.Second

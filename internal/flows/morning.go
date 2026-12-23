@@ -17,6 +17,7 @@ import (
 // logs answers when it goes ahead with what there is.
 type Morning struct {
 	DataPlatform *DataPlatform
+	Serving      Serving
 	Retry        Retry // after a look the data platform didn't answer
 }
 
@@ -28,7 +29,7 @@ var MorningHandlers = slices.Clone(lookHandlers)
 
 // Definition is what the flows service serves.
 func (m Morning) Definition() restate.ServiceDefinition {
-	look := looker{timer{object: MorningObject, retry: m.Retry}, m.DataPlatform.LookAtMorning}
+	look := looker{timer: timer{object: MorningObject, retry: m.Retry}, call: m.DataPlatform.LookAtMorning, serving: m.Serving}
 	return restate.NewObject(MorningObject,
 		restate.WithDocumentation("A day's rankings, keyed by the date: the projection and the boards, the scores of the "+
 			"nights since, then the analyst, one a look."),

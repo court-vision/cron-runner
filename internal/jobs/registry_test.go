@@ -19,6 +19,7 @@ import (
 	"gofer/internal/scheduler"
 	"gofer/internal/task"
 
+	"github.com/court-vision/typestry/go/dataplatform"
 	"github.com/go-co-op/gocron/v2"
 	"github.com/rs/zerolog"
 )
@@ -373,6 +374,103 @@ func TestTheGameNightsAreTheFlows(t *testing.T) {
 	defs = RegisterAll(client, Targets{Flows: ingress.New("http://restate.test", "t")}, reporter.New("http://data.test", "", log), log)
 	if last := defs[len(defs)-1]; last.Name != "engine-rerun" {
 		t.Errorf("engine-rerun isn't registered without the features service's address: the last job is %s", last.Name)
+	}
+}
+
+// With the sources the flows' too, the clock is live-stats and a beat for each source, on
+// the schedule and under the name of the job that read it, and no job takes an event.
+func TestTheSourcesAreTheFlows(t *testing.T) {
+	was := map[string]scheduler.JobDef{}
+	for _, def := range testRegistry(t) {
+		was[def.Name] = def
+	}
+	log := zerolog.New(io.Discard)
+	client := pipeline.NewClient(&config.Config{DataPlatformURL: "http://data.test", RequestTimeout: time.Second}, log)
+	defs := RegisterAll(client, Targets{Features: client.WithTarget("http://features.test", "t"), API: client.WithTarget("http://api.test", "t"),
+		Flows: ingress.New("http://restate.test", "t"), Sources: true, Live: func(string) {}}, reporter.New("http://data.test", "", log), log)
+	beats := map[string]string{"availability": "tick:availability", "news": "tick:news", "player-profiles": "tick:profiles", "schedule-sync": "tick:schedule"}
+	sched := scheduler.New(log)
+	if len(defs) != 1+len(beats) || len(beats) != len(ingress.Sources) {
+		t.Fatalf("%d jobs", len(defs))
+	}
+	for _, def := range defs {
+		before := was[def.Name]
+		if def.Schedule != before.Schedule || def.WithSeconds != before.WithSeconds || !def.Singleton || len(def.On) != 0 {
+			t.Errorf("%s = %+v, was %+v", def.Name, def, before)
+		}
+		if def.Name == "live-stats" {
+			if live := def.Task.(*task.TriggerTask); live.Then == nil || def.Rest == nil || live.Name() != before.Task.Name() {
+				t.Errorf("live-stats = %+v", def)
+			}
+		} else if def.Task.Name() != beats[def.Name] || def.Timeout <= 0 {
+			t.Errorf("%s: %s with %s", def.Name, def.Task.Name(), def.Timeout)
+		}
+		if err := sched.Register(def); err != nil {
+			t.Error(err)
+		}
+	}
+	if events := sched.EventJobs(); len(events) != 0 {
+		t.Errorf("jobs that take events: %v", events)
+	}
+}
+
+// A beat is sent until Restate takes it, with the time it was for. The read it sets off
+// is the flows' to report; a beat that never got in is reported here.
+func TestABeat(t *testing.T) {
+	var mu sync.Mutex
+	refusals, sent := 2, []dataplatform.Tick{}
+	restate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Path != "/Source/profiles/tick/send" || r.Header.Get(ingress.CommandHeader) !=
+			ingress.SignCommand("test-token", dataplatform.SourceObject, "profiles", dataplatform.SourceTickCommand, body) {
+			t.Errorf("sent %s %v %s", r.URL, r.Header, body)
+		}
+		var beat dataplatform.Tick
+		if err := json.Unmarshal(body, &beat); err != nil {
+			t.Error(err)
+		}
+		sent = append(sent, beat)
+		if refusals > 0 {
+			refusals--
+			http.Error(w, "no such service", http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer restate.Close()
+	reports := make(chan reporter.RunReport, 10)
+	platform := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var run reporter.RunReport
+		_ = json.NewDecoder(r.Body).Decode(&run)
+		reports <- run
+	}))
+	defer platform.Close()
+	beat := sourceTick{flows: ingress.New(restate.URL, "test-token"), source: ingress.SourceProfiles, name: "player-profiles", log: zerolog.Nop(),
+		rep: reporter.New(platform.URL, "test-token", zerolog.Nop()), retry: time.Millisecond}
+
+	if err := beat.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 3 || time.Since(sent[0].At) > time.Minute || !sent[2].At.Equal(sent[0].At) {
+		t.Fatalf("sent %v, want one beat three times", sent)
+	}
+	mu.Lock()
+	refusals = 1000
+	mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := beat.Run(ctx); err == nil {
+		t.Fatal("a beat nobody took is a success")
+	}
+	select {
+	case run := <-reports: // the first one reported, so the beat that got in wasn't
+		if run.JobName != "player-profiles" || run.Result != "failure" || run.Attempts < 2 || run.ErrorMessage == nil {
+			t.Fatalf("reported %+v", run)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("not reported")
 	}
 }
 

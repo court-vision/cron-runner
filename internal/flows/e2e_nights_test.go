@@ -16,6 +16,7 @@ import (
 
 	"gofer/internal/ingress"
 
+	"github.com/court-vision/typestry/go/backend"
 	"github.com/court-vision/typestry/go/dataplatform"
 	"github.com/rs/zerolog"
 )
@@ -74,16 +75,16 @@ func gameNightsEndToEnd(t *testing.T, platform, engine *fakeBackend) {
 	})
 
 	t.Run("an engine run an operator cancels is marked stopped", func(t *testing.T) {
-		until := make(held)
+		until, answer := held(t)
 		engine.answers(rerunPath, newPrices, unmoved)
-		platform.answers(dataplatform.KeepNightPricesPath(), until)
+		platform.answers(dataplatform.KeepNightPricesPath(), after{until, http.StatusServiceUnavailable})
 		pokeIt("verdict.changed")
 		var timer string
 		waitUntil(t, "a run timed", func() bool { timer = strings.Trim(engineState()["timer"], `"`); return timer != "" })
 		waitUntil(t, "the prices being kept", func() bool { return kept() == 1 })
 		cancelInvocation(t, timer)
 		time.Sleep(time.Second) // the cancel reaches the run before its call answers
-		close(until)
+		answer()
 		waitUntil(t, "the run marked stopped", func() bool { return engineState()["stopped"] == "true" })
 		pokeIt("by hand")
 		waitUntil(t, "the next poke's run", func() bool { return runs() == 2 && len(engineState()) == 0 })
@@ -182,11 +183,11 @@ func gameNightsEndToEnd(t *testing.T, platform, engine *fakeBackend) {
 	t.Run("the timers are read back from the data platform, and the calendar goes round", func(t *testing.T) {
 		quality, night, morning := dataplatform.LookAtCalendarPath("data-quality"), "2026-12-24", "2026-12-25"
 		platform.answers(quality, dataplatform.LookAnswer{Did: "45 checks", DueAt: soon(24 * time.Hour)})
-		platform.answers(dataplatform.LookAtCalendarPath("day-turn"), dataplatform.LookAnswer{Did: "the day turned", DueAt: soon(23 * time.Hour),
+		platform.answers(dataplatform.LookAtCalendarPath("playoffs"), dataplatform.LookAnswer{Did: "the games of the night", DueAt: soon(23 * time.Hour),
 			Reprice: true, Timed: []dataplatform.Timer{{Object: dataplatform.TimedObjectMorning, Key: morning, DueAt: *soon(2 * time.Hour)}}})
 		platform.answers(dataplatform.ReadTimersPath(), http.StatusNotFound, dataplatform.Timers{Timers: []dataplatform.Timer{
 			{Object: dataplatform.TimedObjectCalendar, Key: "data-quality", DueAt: *soon(-time.Hour)},
-			{Object: dataplatform.TimedObjectCalendar, Key: "day-turn", DueAt: *now()},
+			{Object: dataplatform.TimedObjectCalendar, Key: "playoffs", DueAt: *now()},
 			{Object: dataplatform.TimedObjectNight, Key: night, DueAt: *soon(time.Hour)},
 		}}, dataplatform.Timers{Timers: []dataplatform.Timer{}})
 		before := runs()
@@ -194,11 +195,11 @@ func gameNightsEndToEnd(t *testing.T, platform, engine *fakeBackend) {
 			t.Fatal("restore was refused")
 		}
 		waitUntil(t, "the day's jobs run and timed again", func() bool {
-			return dueIn(stateOf(t, CalendarObject, "data-quality")) > 23*time.Hour && dueIn(stateOf(t, CalendarObject, "day-turn")) > 22*time.Hour
+			return dueIn(stateOf(t, backend.CalendarObject, "data-quality")) > 23*time.Hour && dueIn(stateOf(t, backend.CalendarObject, "playoffs")) > 22*time.Hour
 		})
 		waitUntil(t, "the night timed", func() bool { return dueIn(stateOf(t, dataplatform.NightObject, night)) > 50*time.Minute })
-		waitUntil(t, "the new day's morning timed", func() bool { return dueIn(stateOf(t, MorningObject, morning)) > 110*time.Minute })
-		waitUntil(t, "the new day priced", func() bool { return runs() == before+1 })
+		waitUntil(t, "the morning after timed", func() bool { return dueIn(stateOf(t, MorningObject, morning)) > 110*time.Minute })
+		waitUntil(t, "the engine run", func() bool { return runs() == before+1 })
 		waitUntil(t, "the list read twice, and let go", func() bool {
 			return len(platform.askedOf(dataplatform.ReadTimersPath())) == 3 && len(stateOf(t, TimersObject, gameNightsKey)) == 0
 		})
@@ -209,7 +210,7 @@ func gameNightsEndToEnd(t *testing.T, platform, engine *fakeBackend) {
 
 	t.Run("each run was reported", func(t *testing.T) {
 		// They are sent off the flow's path, so each may come a moment later
-		for _, job := range []string{"post-game", "daily-rankings", "data-quality", "day-turn", "engine-rerun", "night-prices"} {
+		for _, job := range []string{"post-game", "daily-rankings", "data-quality", "playoffs", "engine-rerun", "night-prices"} {
 			waitUntil(t, job+" reported", func() bool { return reported(t, platform)[job] == "success 200" })
 		}
 	})

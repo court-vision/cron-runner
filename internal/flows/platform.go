@@ -2,7 +2,9 @@ package flows
 
 import (
 	"context"
+	"time"
 
+	"gofer/internal/ingress"
 	"gofer/internal/pipeline"
 	"gofer/internal/reporter"
 
@@ -10,8 +12,8 @@ import (
 )
 
 // DataPlatform is the data platform's step routes, with the pipeline token: the
-// looks at a night, a morning and a job of the calendar, and what the pricing
-// engine's rerun is followed by.
+// looks at a night, a morning, a job of the calendar, an outside source and the unread
+// news, and what the pricing engine's rerun is followed by.
 //
 // A look does one thing and answers when the next one is. A pipeline that failed
 // is an answer like any other (what failed, and when it is tried again), so a call
@@ -36,6 +38,29 @@ func (d *DataPlatform) LookAtMorning(ctx context.Context, day string, look datap
 // LookAtCalendar runs a job of the calendar, which is reported under its own name.
 func (d *DataPlatform) LookAtCalendar(ctx context.Context, job string, look dataplatform.Look) (dataplatform.LookAnswer, error) {
 	return post[dataplatform.LookAnswer](ctx, d.as(job), calendarTimeout, dataplatform.LookAtCalendarPath(job), look)
+}
+
+// sourceRuns is each source's job, the name its reads are reported under, and how long
+// one may take.
+var sourceRuns = map[string]struct {
+	job   string
+	limit time.Duration
+}{
+	ingress.SourceAvailability: {"availability", 2 * time.Minute},
+	ingress.SourceNews:         {"news", newsTimeout},
+	ingress.SourceProfiles:     {"player-profiles", sourceTimeout},
+	ingress.SourceSchedule:     {"schedule-sync", sourceTimeout},
+}
+
+// LookAtSource reads an outside source, if one of its feeds is due, and passes on what has changed.
+func (d *DataPlatform) LookAtSource(ctx context.Context, source string, look dataplatform.Look) (dataplatform.LookAnswer, error) {
+	run := sourceRuns[source]
+	return post[dataplatform.LookAnswer](ctx, d.onTheClock(run.job), run.limit, dataplatform.LookAtSourcePath(source), look)
+}
+
+// LookAtUnreadNews has the model read the news it hasn't.
+func (d *DataPlatform) LookAtUnreadNews(ctx context.Context, look dataplatform.Look) (dataplatform.LookAnswer, error) {
+	return post[dataplatform.LookAnswer](ctx, d.as("news-claims"), newsTimeout, dataplatform.LookAtUnreadNewsPath(), look)
 }
 
 // ReadTimers lists every night, morning and calendar job that has a time.

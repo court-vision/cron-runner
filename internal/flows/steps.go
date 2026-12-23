@@ -28,6 +28,10 @@ const (
 	calendarTimeout = 10 * time.Minute // a look at a job of the calendar runs it
 	morningTimeout  = 17 * time.Minute // a look at a morning runs one of its steps: the analyst's may take 15 minutes
 	pricesTimeout   = 10 * time.Second // keeping the night's prices: the engine's next rerun waits for it
+	sourceTimeout   = 5 * time.Minute  // a read of an outside source, its slowest (sourceRuns has each one's own)
+	newsTimeout     = 4 * time.Minute  // a read of the feeds; the news reader's run, a few requests to an outside model
+	scratchTimeout  = 9 * time.Minute  // a late scratch reads, and may write, the board of every team that wants it
+	teamTimeout     = 2 * time.Minute  // a look at a team Dime runs: a check-in is begun, not waited for
 )
 
 // client calls one of the services the flows drive: its step routes (POST, at the
@@ -41,6 +45,7 @@ type client struct {
 
 	reports *reporter.Reporter // nil: calls aren't reported
 	job     string             // the job a call is reported as ("": it isn't)
+	clocks  bool               // the call is what a clock's beat asked for, so its report pings the heartbeat
 }
 
 func newClient(baseURL, token string, reports *reporter.Reporter) client {
@@ -53,6 +58,14 @@ func newClient(baseURL, token string, reports *reporter.Reporter) client {
 // aren't journaled, so a replay, which makes no call, reports nothing.
 func (c client) as(job string) client {
 	c.job = job
+	return c
+}
+
+// onTheClock is as for a job that a clock's beat sets off. The clock only hands it over, so
+// the outside monitor hears that it is done from here (Config.HeartbeatURL).
+func (c client) onTheClock(job string) client {
+	c = c.as(job)
+	c.clocks = true
 	return c
 }
 
@@ -140,7 +153,7 @@ func (c client) report(start time.Time, status int, raw []byte, err error) {
 		text := err.Error()
 		result, said = "failure", &text
 	}
-	c.reports.Report(c.job, start, end, end.Sub(start).Milliseconds(), result, code, 1, said, string(raw), false)
+	c.reports.Report(c.job, start, end, end.Sub(start).Milliseconds(), result, code, 1, said, string(raw), c.clocks)
 }
 
 // Backend is the backend's step routes, with the pipeline token.
@@ -200,6 +213,23 @@ func (b *Backend) RunAsks(ctx context.Context, teamID string) (backend.AskAnswer
 // ReadTimers lists every timer the rows call for.
 func (b *Backend) ReadTimers(ctx context.Context) (backend.Timers, error) {
 	return post[backend.Timers](ctx, b.client, quickTimeout, backend.ReadTimersPath(), struct{}{})
+}
+
+// AnswerLateScratch makes, or suggests, the swap a changed verdict calls for.
+func (b *Backend) AnswerLateScratch(ctx context.Context, change backend.ScratchedPlayer) (backend.ScratchAnswer, error) {
+	return post[backend.ScratchAnswer](ctx, b.as("late-scratch"), scratchTimeout, backend.AnswerLateScratchPath(), change)
+}
+
+// LookAtTeam records what a team heard and starts its check-in, if one is due.
+func (b *Backend) LookAtTeam(ctx context.Context, teamID string, heard backend.LookAtTeam) (backend.TeamAnswer, error) {
+	return post[backend.TeamAnswer](ctx, b.as("dime-checkins"), teamTimeout, backend.LookAtTeamPath(teamID), heard)
+}
+
+// SaveSettings stores what a user saved. Its caller waits a little past the time the
+// save is good until, so the call is given that long and a second for its answer.
+func (b *Backend) SaveSettings(ctx context.Context, userID string, cmd backend.SaveSettings) (backend.SettingsAnswer, error) {
+	limit := min(time.Until(cmd.GoodUntil)+time.Second, quickTimeout)
+	return post[backend.SettingsAnswer](ctx, b.client, limit, backend.SaveSettingsPath(userID), cmd)
 }
 
 // RedactOldQuestions runs the daily sweep of old question texts.

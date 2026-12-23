@@ -208,7 +208,7 @@ func timersEndToEnd(t *testing.T, fake *fakeBackend) {
 		call(t, id, "cancel", backend.CancelPickup{TeamID: team}, "")
 	}
 	// The sweep that failed was tried again, and the next is tomorrow's
-	sweep := func() map[string]string { return stateOf(t, CalendarObject, retentionJob) }
+	sweep := func() map[string]string { return stateOf(t, backend.CalendarObject, retentionJob) }
 	waitUntil(t, "the sweep made and timed again", func() bool {
 		return len(fake.askedOf(backend.RedactOldQuestionsPath())) == 2 && dueIn(sweep()) > 23*time.Hour
 	})

@@ -3,12 +3,10 @@ package flows
 import (
 	"cmp"
 	"context"
-	"slices"
 	"time"
 
 	"gofer/internal/ingress"
 
-	"github.com/court-vision/typestry/go/backend"
 	restate "github.com/restatedev/sdk-go"
 	"github.com/rs/zerolog"
 )
@@ -21,10 +19,10 @@ import (
 // its job of the calendar), the data platform's under game-nights (nights, mornings
 // and the calendar).
 //
-// The service asks for it each time it starts. So a pickup, lane or ask stored
-// some other way (before it was a flow, by a hand-made change to its row) or
-// lost with Restate's storage is timed again by the next deploy at the latest,
-// and at once by calling Timers/rows/restore in Restate's UI. It may be called by
+// The service asks for it each time it starts, and the calendar, where it is served, once
+// each day has turned. So a pickup, lane or ask stored some other way (by a hand-made
+// change to its row), whose word was lost, or lost with Restate's storage is timed again
+// within a day, and at once by calling Timers/rows/restore in Restate's UI. It may be called by
 // anyone on the private network, unsigned: it only ever makes the timers what the
 // database says they are.
 //
@@ -35,6 +33,7 @@ import (
 type Timers struct {
 	Backend      *Backend
 	DataPlatform *DataPlatform // nil: this service has no game nights
+	Serving      Serving
 	Retry        Retry         // after a list that wasn't answered (zero: 10 s doubling to 5 minutes)
 	Again        time.Duration // how long after the first list the second is read (zero: 5 minutes)
 }
@@ -106,16 +105,8 @@ func (t Timers) rows(ctx restate.ObjectContext) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	served := []backend.TimedObject{backend.TimedObjectPickup, backend.TimedObjectLane, backend.TimedObjectAsk}
-	if t.DataPlatform != nil {
-		served = append(served, backend.TimedObjectCalendar)
-	}
 	for _, due := range list.Timers {
-		if !slices.Contains(served, due.Object) {
-			ctx.Log().Error("the backend lists a timer for an object this service doesn't have", "object", due.Object, "key", due.Key)
-			continue
-		}
-		sendTime(ctx, string(due.Object), due.Key, due.DueAt)
+		t.Serving.time(ctx, string(due.Object), due.Key, due.DueAt)
 	}
 	return len(list.Timers), nil
 }
@@ -130,7 +121,9 @@ func (t Timers) gameNights(ctx restate.ObjectContext) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	sendTimes(ctx, list.Timers)
+	for _, due := range list.Timers {
+		t.Serving.time(ctx, string(due.Object), due.Key, due.DueAt)
+	}
 	return len(list.Timers), nil
 }
 

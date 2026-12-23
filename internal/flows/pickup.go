@@ -1,7 +1,8 @@
 // Package flows holds the durable flows that run on Restate (Backboard row
 // restate-flows): a team's (the Pickup, Lane and Ask objects), a game night's
-// (Night, Morning, Calendar and Engine), and Timers, which sets their timers
-// again from the database.
+// (Night, Morning, Calendar and Engine), the outside sources and what follows from
+// them (Source, NewsReader, LateScratch and Team), a user's settings (Account), and
+// Timers, which sets their timers again from the database.
 //
 // A pickup is a command. The backend checks it against the board and the pool,
 // takes an id from the table's sequence, and calls Pickup/{id}/schedule through
@@ -34,6 +35,12 @@
 // tried again on its own, nothing has to notice that the one before it is done, and
 // an object's state says what it waits for. The four are served once this service
 // has the data platform's and the features service's addresses (Services).
+//
+// An outside source is read on the clock's beat (source.go), and the look that read it
+// answers with everything that was stored since the last answer, by whoever: from there a
+// verdict goes to its player's LateScratch (late_scratch.go) and to the teams Dime runs
+// that have him (team.go), and news to the model that reads it (news_reader.go). No table's
+// trigger and no event says so. These are served with SOURCES_IN_FLOWS set.
 //
 // Restate's ingress takes calls from anything on the private network, so the
 // commands run only when one of our services signed them (command.go); the handlers

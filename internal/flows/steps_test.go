@@ -1,6 +1,7 @@
 package flows
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,9 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"gofer/internal/ingress"
 	"gofer/internal/reporter"
 
 	"github.com/court-vision/typestry/go/backend"
@@ -53,22 +57,26 @@ func TestAStepSendsTheTokenAndReadsTheAnswer(t *testing.T) {
 // Each object serves every command our services send it, and what the flows send
 // each other: no more and no fewer, since registration waits for exactly these.
 // Without the data platform's and the engine's addresses the game nights' four aren't
-// there, nor is their list of timers asked for.
+// there, nor is their list of timers asked for, and the sources' four come with
+// SOURCES_IN_FLOWS on top of those.
 func TestTheObjectsServeTheirCommands(t *testing.T) {
 	cfg := Config{BackendURL: "http://backend", Token: "tok"}
-	team := []string{"Ask", "Lane", "Pickup", "Timers"}
+	team := []string{"Account", "Ask", "Lane", "Pickup", "Timers"}
 	for _, c := range []struct {
 		platform, features string
+		sources            bool
 		want               []string
 		lists              []string
 	}{
-		{"", "", team, []string{"rows"}},
-		{"http://data", "", team, []string{"rows"}},
-		{"", "http://features", team, []string{"rows"}},
-		{"http://data", "http://features", []string{"Ask", "Calendar", "Engine", "Lane", "Morning", "Night", "Pickup", "Timers"},
+		{"", "", false, team, []string{"rows"}},
+		{"http://data", "", true, team, []string{"rows"}},
+		{"", "http://features", true, team, []string{"rows"}},
+		{"http://data", "http://features", false, []string{"Account", "Ask", "Calendar", "Engine", "Lane", "Morning", "Night", "Pickup", "Timers"},
 			[]string{"rows", "game-nights"}},
+		{"http://data", "http://features", true, []string{"Account", "Ask", "Calendar", "Engine", "Lane", "LateScratch", "Morning", "NewsReader",
+			"Night", "Pickup", "Source", "Team", "Timers"}, []string{"rows", "game-nights"}},
 	} {
-		cfg.DataPlatformURL, cfg.FeaturesURL = c.platform, c.features
+		cfg.DataPlatformURL, cfg.FeaturesURL, cfg.Sources = c.platform, c.features, c.sources
 		services := Connect(cfg, zerolog.Nop())
 		if got := slices.Sorted(maps.Keys(services.Handlers())); !slices.Equal(got, c.want) {
 			t.Fatalf("%+v: registers %v, want %v", c, got, c.want)
@@ -90,6 +98,37 @@ func TestTheObjectsServeTheirCommands(t *testing.T) {
 	}
 }
 
+// A time for an object goes where that object is served, and one that isn't there because of a
+// setting is told apart from one this build has never heard of.
+func TestATimeGoesToWhatIsServed(t *testing.T) {
+	off, nights, all := Serving{}, Serving{GameNights: true}, Serving{GameNights: true, Sources: true}
+	for _, c := range []struct {
+		object, key string
+		by          []Serving // who takes it
+		unknown     bool
+	}{
+		{"Pickup", "41", []Serving{off, nights, all}, false},
+		{"Lane", "21", []Serving{off, nights, all}, false},
+		{"Ask", "21", []Serving{off, nights, all}, false},
+		{"Night", "2026-12-25", []Serving{nights, all}, false},
+		{"Morning", "2026-12-25", []Serving{nights, all}, false},
+		{"Calendar", "day-turn", []Serving{nights, all}, false},
+		{"Calendar", "question-retention", []Serving{nights, all}, false},
+		{"Calendar", "pre-game", []Serving{all}, false},
+		{"Source", "availability", []Serving{all}, false},
+		{"NewsReader", "nba", []Serving{all}, false},
+		{"Team", "21", []Serving{all}, false},
+		{"Season", "2027", nil, true},
+	} {
+		for _, serving := range []Serving{off, nights, all} {
+			served, known := serving.takes(c.object, c.key)
+			if served != slices.Contains(c.by, serving) || known == c.unknown {
+				t.Errorf("%s %s with %+v: served %v, known %v", c.object, c.key, serving, served, known)
+			}
+		}
+	}
+}
+
 // What a run of a job came to goes to the data platform under the job's name; the
 // steps of a command, and reading the timers, are nobody's job.
 func TestAStepThatIsAJobsRunIsReported(t *testing.T) {
@@ -107,6 +146,13 @@ func TestAStepThatIsAJobsRunIsReported(t *testing.T) {
 	platform.answers(dataplatform.LookAtCalendarPath("playoffs"), dataplatform.LookAnswer{Did: "nothing yet"})
 	platform.answers(dataplatform.KeepNightPricesPath(), dataplatform.NightPricesKept{Kept: 4})
 	platform.answers(dataplatform.ReadTimersPath(), dataplatform.Timers{Timers: []dataplatform.Timer{}})
+	for _, source := range ingress.Sources {
+		platform.answers(dataplatform.LookAtSourcePath(source), dataplatform.LookAnswer{Did: "nothing due"})
+	}
+	platform.answers(dataplatform.LookAtUnreadNewsPath(), http.StatusServiceUnavailable)
+	others.answers(backend.AnswerLateScratchPath(), backend.ScratchAnswer{Outcome: backend.ScratchOutcomeAnswered})
+	others.answers(backend.LookAtTeamPath("7"), backend.TeamAnswer{Did: "nothing due"})
+	others.answers(backend.SaveSettingsPath("11"), backend.SettingsAnswer{Outcome: backend.SettingsOutcomeSaved})
 	others.answers("/v1/rerun", bare(`{"refreshed":{"outcome":"rerun","players":3}}`))
 	others.answers(backend.DecideLanesPath("7"), backend.LaneAnswer{Outcome: backend.LaneOutcomeLooked})
 	others.answers(backend.RunAsksPath("7"), backend.AskAnswer{Outcome: backend.AskOutcomeLooked})
@@ -126,10 +172,23 @@ func TestAStepThatIsAJobsRunIsReported(t *testing.T) {
 	_, _ = services.Backend.RunAsks(ctx, "7")
 	_, _ = services.Backend.RedactOldQuestions(ctx)
 	_, _ = services.Backend.StoreAsk(ctx, "7", backend.ScheduleAsk{})
+	for _, source := range ingress.Sources {
+		if _, err := services.DataPlatform.LookAtSource(ctx, source, look); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _ = services.DataPlatform.LookAtUnreadNews(ctx, look)
+	_, _ = services.Backend.AnswerLateScratch(ctx, backend.ScratchedPlayer{})
+	_, _ = services.Backend.LookAtTeam(ctx, "7", backend.LookAtTeam{})
+	if _, err := services.Backend.SaveSettings(ctx, "11", backend.SaveSettings{GoodUntil: time.Now().Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
 
 	want := map[string]string{"post-game": "success 200", "daily-rankings": "failure 502", "playoffs": "success 200",
 		"night-prices": "success 200", "engine-rerun": "success 200", "scheduled-pickups": "success 200", "stream-lanes": "success 200",
-		"dime-asks": "success 200", "question-retention": "success 200"}
+		"dime-asks": "success 200", "question-retention": "success 200", "availability": "success 200", "news": "success 200",
+		"player-profiles": "success 200", "schedule-sync": "success 200", "news-claims": "failure 503", "late-scratch": "success 200",
+		"dime-checkins": "success 200"}
 	var got map[string]string
 	for range 100 {
 		if got = reported(t, platform); len(got) == len(want) {
@@ -171,6 +230,61 @@ func TestAnAnswerThatCantBeReadIsAFailedRun(t *testing.T) {
 	waitUntil(t, "the reports", func() bool { return len(reported(t, platform)) == len(want) })
 	if got := reported(t, platform); !maps.Equal(got, want) {
 		t.Fatalf("reported %v, want %v", got, want)
+	}
+}
+
+// monitored answers for the outside monitor's host, and passes everything else on.
+type monitored struct {
+	pings atomic.Int32
+	next  http.RoundTripper
+}
+
+func (m *monitored) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host != "uptime.test" {
+		return m.next.RoundTrip(r)
+	}
+	m.pings.Add(1)
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: http.Header{}, Request: r}, nil
+}
+
+// The outside monitor hears of a source that was read, once the data platform has the
+// report of it: the clock's beat is behind it. A read that failed, and work that no beat
+// asked for, are reported and no more.
+func TestASourceThatWasReadPingsTheHeartbeat(t *testing.T) {
+	monitor := &monitored{next: http.DefaultTransport}
+	http.DefaultTransport = monitor
+	t.Cleanup(func() { http.DefaultTransport = monitor.next })
+	platform := newFakeBackend("tok")
+	srv := httptest.NewServer(platform)
+	defer srv.Close()
+	cfg := Config{BackendURL: srv.URL, Token: "tok", DataPlatformURL: srv.URL, FeaturesURL: srv.URL, FeaturesToken: "tok", Sources: true,
+		HeartbeatURL: "https://uptime.test/ping/secret"}
+	platform.answers(jobRuns, struct{}{})
+	platform.answers(dataplatform.LookAtNightPath("2026-12-22"), dataplatform.LookAnswer{Did: "stored the game logs"})
+	news, availability := dataplatform.LookAtSourcePath(ingress.SourceNews), dataplatform.LookAtSourcePath(ingress.SourceAvailability)
+	platform.answers(news, http.StatusBadGateway)
+	platform.answers(availability, dataplatform.LookAnswer{Did: "nothing due"})
+	runs := func() int { return len(platform.askedOf(jobRuns)) }
+
+	services := Connect(cfg, zerolog.Nop())
+	_, _ = services.DataPlatform.LookAtNight(t.Context(), "2026-12-22", dataplatform.Look{})
+	_, _ = services.DataPlatform.LookAtSource(t.Context(), ingress.SourceNews, dataplatform.Look{})
+	waitUntil(t, "both reported", func() bool { return runs() == 2 })
+	time.Sleep(50 * time.Millisecond)
+	if n := monitor.pings.Load(); n != 0 {
+		t.Fatalf("%d pings, want none", n)
+	}
+	_, _ = services.DataPlatform.LookAtSource(t.Context(), ingress.SourceAvailability, dataplatform.Look{})
+	waitUntil(t, "the monitor pinged", func() bool { return monitor.pings.Load() == 1 })
+
+	var logs bytes.Buffer
+	cfg.HeartbeatURL = "http://uptime.test/ping/secret" // the URL is a credential
+	services = Connect(cfg, zerolog.New(&logs))
+	_, _ = services.DataPlatform.LookAtSource(t.Context(), ingress.SourceAvailability, dataplatform.Look{})
+	waitUntil(t, "that one reported", func() bool { return runs() == 4 })
+	time.Sleep(50 * time.Millisecond)
+	if n := monitor.pings.Load(); n != 1 || !strings.Contains(logs.String(), "heartbeat_off") || strings.Contains(logs.String(), "secret") {
+		t.Fatalf("%d pings, log %q", n, logs.String())
 	}
 }
 

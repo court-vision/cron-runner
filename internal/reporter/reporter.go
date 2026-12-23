@@ -41,8 +41,9 @@ type RunReport struct {
 	ErrorMessage    *string   `json:"error_message,omitempty"`
 	ResponseSnippet *string   `json:"response_snippet,omitempty"`
 
-	// FromClock: the run was a clock tick (or a run by hand), not events. Only
-	// these ping the heartbeat. Not sent.
+	// FromClock: the run was a clock tick (or a run by hand), or the read of a source
+	// that a clock's beat set off in the flows, not events. Only these ping the
+	// heartbeat. Not sent.
 	FromClock bool `json:"-"`
 }
 
@@ -152,8 +153,8 @@ func heartbeatError(err error) string {
 }
 
 // Report sends a job run report asynchronously. It never blocks the caller.
-// fromClock says the run was a clock tick (or a run by hand) rather than
-// events: only those ping the heartbeat.
+// fromClock says the run was a clock's (RunReport.FromClock) rather than events:
+// only those ping the heartbeat.
 func (r *Reporter) Report(jobName string, triggeredAt time.Time, completedAt time.Time,
 	durationMs int64, result string, httpStatus *int, attempts int,
 	errMsg *string, responseBody string, fromClock bool,
