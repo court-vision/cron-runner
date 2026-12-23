@@ -1,6 +1,7 @@
-// Command live-wire is the live wire: it streams live stats to the browsers
-// that have the app open, as server-sent events. The clock sends it each live
-// run's sheet (POST /v1/sheet) and it sends every open stream what changed. It
+// Command live-wire is the live wire: it streams live stats and plays to the
+// browsers that have the app open, as server-sent events. The clock sends it
+// each live run's sheet (POST /v1/sheet) and each change to a game's plays
+// (POST /v1/plays), and it sends every open stream what it subscribed to. It
 // holds no data of its own beyond the night's last sheet, reads no database and
 // polls nothing. See internal/wire.
 package main

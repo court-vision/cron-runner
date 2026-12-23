@@ -66,6 +66,11 @@ import (
 //	               night's sheet (every game's score, every player's line),
 //	               which goes on to the live wire (LIVE_WIRE_URL, internal/wire)
 //	               for the browsers' streams; the job never waits for the wire.
+//	               It also names the games whose plays are due (data.plays_due:
+//	               those in play, and those just over until read to the end),
+//	               and the plays reader (plays.go) then asks for those beside
+//	               this tick, one call at a time. Reported as live-plays, which
+//	               has no schedule of its own: no game on, no call.
 //	post-game      Game logs, season/rolling/advanced stats, ownership, matchup
 //	               scores, schedule. Events only, no clock: live stats says when
 //	               every game of the night is final and stored (slate.final
@@ -383,9 +388,10 @@ const lateScratchTimeout = 10 * time.Minute
 type Targets struct {
 	Features *pipeline.Client // the features service (the pricing engine)
 	API      *pipeline.Client // the backend API
-	// Wire gets each live-stats answer, for the live wire (internal/wire's
-	// Forwarder.Offer). Nil: the answers go nowhere.
-	Wire func(answer string)
+	// Live gets each live-stats answer: its sheet is for the live wire
+	// (internal/wire's Forwarder), and the games whose plays are due for the
+	// plays reader (PlaysReader). Nil: the answers go nowhere.
+	Live func(answer string)
 }
 
 // RegisterAll returns all scheduled job definitions.
@@ -409,10 +415,10 @@ func RegisterAll(client *pipeline.Client, targets Targets, rep *reporter.Reporte
 	// The news tick answers once its reads are stored, which can take most of the
 	// job's four minutes: its requests get that long (not REQUEST_TIMEOUT), and a
 	// tick whose pipeline failed is reported failed though it answered 200.
-	// Each live run's answer carries the night as the run left it; the live
-	// wire streams it to browsers.
+	// Each live run's answer carries the night as the run left it, which the
+	// live wire streams to browsers, and names the games whose plays are due.
 	live := trigger("live-stats", dataplatform.TriggerLiveStatsPath())
-	live.Then = targets.Wire
+	live.Then = targets.Live
 	// With no game on, the 5 s tick goes back to every 15 s (liveQuietEvery).
 	live.Quiet = pipeline.Quiet
 	live.QuietEvery = liveQuietEvery
