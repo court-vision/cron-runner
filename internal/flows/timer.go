@@ -34,7 +34,7 @@ type Retry struct {
 
 const (
 	defaultRetryFirst  = 30 * time.Second
-	defaultRetryMax    = time.Hour
+	defaultRetryMax    = 5 * time.Minute // what waits here is wanted before a tip-off, or within the hour
 	retryDoublingLimit = 8
 )
 

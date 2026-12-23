@@ -58,6 +58,7 @@ func (t Timers) Definition() restate.ServiceDefinition {
 	return restate.NewObject(TimersObject,
 		restate.WithDocumentation("Sets every timer the database's rows call for that isn't held. Call restore on the "+
 			"key "+timersKey+" to do it now."),
+		persistent,
 	).
 		Handler(restoreHandler, restate.NewObjectHandler(t.Restore)).
 		Handler(fireHandler, restate.NewObjectHandler(t.Fire, restate.WithIngressPrivate(true)))

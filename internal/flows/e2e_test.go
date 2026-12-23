@@ -58,6 +58,7 @@ func TestEndToEnd(t *testing.T) {
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + base, "RESTATE_BASE_DIR=" + base,
 		"RESTATE_NODE_NAME=test", "RESTATE_BIND_IP=127.0.0.1", "RESTATE_DEFAULT_NUM_PARTITIONS=2",
 		"RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE=128 MiB", "RESTATE_DISABLE_TELEMETRY=true",
+		"RESTATE_DEFAULT_RETRY_POLICY__MAX_ATTEMPTS=2", // the outage test: the objects' own rule must hold instead
 		"RESTATE_WORKER__INVOKER__REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE=" + keyFile}
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
@@ -84,7 +85,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 	srv := HTTPServer(flowsAddr, handler) // as cmd/flows serves it
 	go func() { _ = srv.ListenAndServe() }()
-	defer srv.Close()
+	defer func() { srv.Close() }()
 	if !(Register{AdminURL: admin, SelfURL: "http://" + flowsAddr, Log: zerolog.Nop(),
 		Want:  Handlers(),
 		First: 500 * time.Millisecond, Every: 500 * time.Millisecond, Attempts: 60}).Run(ctx) {
@@ -94,6 +95,18 @@ func TestEndToEnd(t *testing.T) {
 	t.Run("Lane", func(t *testing.T) { laneEndToEnd(t, fake) })
 	t.Run("Ask", func(t *testing.T) { askEndToEnd(t, fake) })
 	t.Run("Timers", func(t *testing.T) { timersEndToEnd(t, fake) })
+
+	t.Run("a timer that comes due while this service is down fires once it is back", func(t *testing.T) {
+		id := newID()
+		fake.script(id, "settle:executed")
+		call(t, id, "schedule", scheduleCmd(41, time.Second), "")
+		srv.Close()
+		time.Sleep(4 * time.Second) // past Restate's own two tries, after which it would park the call
+		srv = HTTPServer(flowsAddr, handler)
+		go func() { _ = srv.ListenAndServe() }()
+		waitUntil(t, "the pickup made", func() bool { return fake.status(id) == "executed" })
+		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
+	})
 }
 
 var lastID = time.Now().Unix() % 100000 * 10

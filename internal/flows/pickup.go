@@ -15,9 +15,8 @@
 // it (ESPN busy, a waiver period, the day before's first tip not reached) answers
 // when it is due next, and the object sends fire to itself again for then. A row
 // that ended clears the object. An attempt the backend doesn't answer (down, or
-// refusing the call) is timed again for later, 30 seconds out and doubling to an
-// hour, as long as it keeps failing: a pickup has no other clock, so
-// its timer is never dropped while the row may still be pending. The backend
+// refusing the call) is timed again for later, 30 seconds out and doubling to five
+// minutes, as long as it keeps failing: a pickup has no other clock, so its timer is never dropped while the row may still be pending. The backend
 // settles a row past its deadline at the first attempt it answers.
 //
 // cancel is a command too: the backend's cancel route marks the row, and the
@@ -107,6 +106,7 @@ func (p Pickup) Definition() restate.ServiceDefinition {
 	return restate.NewObject(backend.PickupObject,
 		restate.WithDocumentation("A scheduled pickup, keyed by its id in usr.scheduled_pickups: stores it, "+
 			"makes it at its time, retries it, and cancels it."),
+		persistent,
 	).
 		Handler(backend.PickupScheduleCommand, restate.NewObjectHandler(p.Schedule)).
 		Handler(backend.PickupCancelCommand, restate.NewObjectHandler(p.Cancel)).

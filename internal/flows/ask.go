@@ -35,6 +35,7 @@ func (a Ask) Definition() restate.ServiceDefinition {
 	return restate.NewObject(backend.AskObject,
 		restate.WithDocumentation("What a team's user asked Dime to do at a time, keyed by the team's id in usr.teams: "+
 			"stores and cancels the asks, and starts each at its time."),
+		persistent,
 	).
 		Handler(backend.AskScheduleCommand, restate.NewObjectHandler(a.Schedule)).
 		Handler(backend.AskCancelCommand, restate.NewObjectHandler(a.Cancel)).

@@ -393,7 +393,7 @@ the object is due next, so a step is tried again only when the call itself faile
 backoff up to six hours for a pickup's write, and twelve seconds for a lane's or an ask's (past its caller's
 wait the step would only answer `late`; the object then looks again soon, since it can't know whether the
 write got in). A timer's look is one call: one that fails (the backend down, or refusing the call) is
-timed again for later, 30 seconds out and doubling to an hour, for as long as it keeps failing, so the
+timed again for later, 30 seconds out and doubling to five minutes, for as long as it keeps failing, so the
 object is free for a command the moment a call ends and never loses its timer; the first attempt the
 backend answers settles a pickup past its deadline. The object's state shows `missed` (failed looks in a
 row) and `due_at` meanwhile, and each miss logs an error.
@@ -408,6 +408,11 @@ calls `Timers/rows/restore`: the backend lists every pending pickup, active lane
 time (`/v1/internal/flows/timers`), and each object is sent its own, which it keeps unless it already holds
 one as soon. So a row stored outside the flows, moved by hand, or lost with Restate's storage is timed again
 by the next deploy at the latest, and at once by calling `Timers` / `rows` / `restore` in Restate's UI.
+
+**When this service is down**, Restate keeps what comes due and tries again until it is back, at most 30
+seconds apart (`persistent` in [`objects.go`](internal/flows/objects.go)). Restate's own rule would give up
+after about an hour and park the call, and a parked call holds its key: everything after it for that team
+would wait until someone resumed it by hand.
 
 The flows service holds nothing between calls and polls nothing. At startup it registers itself
 with Restate's admin API (once; retried for three minutes until Restate lists this build's

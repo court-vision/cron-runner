@@ -38,6 +38,7 @@ func (l Lane) Definition() restate.ServiceDefinition {
 	return restate.NewObject(backend.LaneObject,
 		restate.WithDocumentation("A team's stream lanes, keyed by its id in usr.teams: starts, pauses, resumes and "+
 			"stops them, and makes their decisions when they are due."),
+		persistent,
 	).
 		Handler(backend.LaneStartCommand, restate.NewObjectHandler(l.Start)).
 		Handler(backend.LaneChangeCommand, restate.NewObjectHandler(l.Change)).

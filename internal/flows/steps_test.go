@@ -61,7 +61,7 @@ func TestTheObjectsServeTheBackendsCommands(t *testing.T) {
 
 func TestTheNextLookIsFurtherOutEachTimeInARow(t *testing.T) {
 	var usual Retry
-	for missed, want := range map[int]time.Duration{0: 30 * time.Second, 1: time.Minute, 3: 4 * time.Minute, 7: time.Hour, 1000: time.Hour} {
+	for missed, want := range map[int]time.Duration{0: 30 * time.Second, 1: time.Minute, 3: 4 * time.Minute, 4: 5 * time.Minute, 1000: 5 * time.Minute} {
 		if got := usual.after(missed); got != want {
 			t.Errorf("after %d missed: %s, want %s", missed, got, want)
 		}
