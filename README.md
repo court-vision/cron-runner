@@ -8,7 +8,7 @@ Four Railway services build from here. Each runs one binary, and the binary, its
 |---|---|---|---|
 | `clock` | `cmd/clock` | `Dockerfile.clock` | The clocks for outside sources and the events listener: starts every scheduled and event job. Most of this README. |
 | `live-wire` | `cmd/live-wire` | `Dockerfile.live-wire` | Streams live stats and plays to open browsers. See **The live wire**. |
-| `flows` | `cmd/flows` | `Dockerfile.flows` | The durable flows Restate runs. See **Durable flows on Restate**. |
+| `flows` | `cmd/flows` | `Dockerfile.flows` | The durable flows Restate runs: a team's pickups, lanes and asks, and the game nights. See **Durable flows on Restate**. |
 | `restate` | `restate` | `Dockerfile.restate` | Restate's server: the pinned image, its settings and its key maker. |
 
 `clock` is a small, always-on Go service that triggers the scheduled data pipelines. It runs an in-process cron scheduler, and on each tick fires one authenticated `POST` at a `data-platform` pipeline endpoint, then reports the outcome back to the data-platform so the ops dashboard can show it.
@@ -60,8 +60,9 @@ gofer/
 │   ├── retry/retry.go         # Exponential backoff with Retry-After support
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
+│   ├── ingress/               # Sends signed messages to the flows' objects: the client, and what the clock says of the night
 │   ├── wire/                  # The live wire: sheet diffs, topics, the stream hub and server, and the clock's forwarder
-│   ├── flows/                 # The durable flows Restate runs (pickups, stream lanes, asks), their backend steps, registration
+│   ├── flows/                 # The durable flows Restate runs (pickups, stream lanes, asks, game nights), their steps' clients, registration
 │   └── logger/logger.go       # zerolog setup (JSON or console)
 ├── Dockerfile.clock           # One per service (Railway: RAILWAY_DOCKERFILE_PATH)
 ├── Dockerfile.live-wire
@@ -75,6 +76,8 @@ gofer/
 ## Jobs
 
 All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA game times are US/Eastern, which is UTC-4 (EDT) from mid-March to early November and UTC-5 (EST) otherwise, so every window is padded by an hour to hold across the DST switch. The two clocks that follow the fantasy day's turn at 3 AM ET (`daily-rankings`, `engine-rerun`) are written in New York time instead, with a `CRON_TZ=America/New_York` prefix, so they move with daylight saving; the binary embeds the zone database (`time/tzdata`), since the image has none. `live-stats` uses a six-field expression whose first field is seconds (`WithSeconds: true`); the others are standard five-field cron.
+
+**With `RESTATE_INGRESS_URL` set, the game nights are the durable flows'** (see **The game nights** under **Durable flows on Restate**). `post-game`, `daily-rankings`, `analyst`, `playoffs`, `preseason-market`, `data-quality` and `question-retention` are then not registered here, and `engine-rerun` has no clock: it pokes the engine's object on `verdict.changed`, `note.changed`, `schedule.changed`, `player_team.changed` and `projections.stored`. Without it the clock runs everything in this table.
 
 | Job | UTC schedule | Eastern equivalent | Endpoint (`POST`) | Data-platform gate |
 |---|---|---|---|---|
@@ -184,6 +187,7 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 | `FEATURES_SERVER_ENDPOINT` | no | — | Origin of the **features** service (the pricing engine), for `engine-rerun`. The backend's variable of the same name. Unset: that job is not registered. |
 | `FEATURES_TOKEN` | no | — | Bearer token for the features service; the backend's variable of the same name. |
 | `BACKEND_INTERNAL_URL` | no, but set it | — | Origin of the **backend API**, for `dime-checkins`, `question-retention`, `dime-events` and `late-scratch` (sent `PIPELINE_API_TOKEN`). The data-platform's variable of the same name. Unset: those jobs are not registered, so nothing starts Dime's check-ins. |
+| `RESTATE_INGRESS_URL` | no | — | Restate's ingress (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:8080`). Set: the game nights are the flows' (see **The game nights**), so their seven jobs are not registered, each live-stats answer's `data.night` goes to the night's object, and `engine-rerun` pokes the engine's. Set it only once `flows` serves those objects. Unset: the clock runs those jobs itself. A value that is not a URL stops the clock at startup. |
 | `LIVE_WIRE_URL` | no | — | Origin of the **live wire** (see **The live wire**), on Railway's private network. Each live-stats answer's sheet is sent to `$LIVE_WIRE_URL/v1/sheet`, and what each read of the plays changed to `/v1/plays`. Unset (or no token): they go nowhere (the plays are still read, and kept). |
 | `LIVE_WIRE_TOKEN` | no | — | Bearer token for the live wire; a reference to the wire's variable of the same name. |
 | `MAX_RETRIES` | no | `3` | Retries per trigger on network errors, `429`, and `5xx`. |
@@ -319,7 +323,7 @@ Nothing else changes: `cmd/clock/main.go` registers whatever the registry return
 
 The `clock` service, built from `Dockerfile.clock` (`RAILWAY_DOCKERFILE_PATH`), always on (this is **not** a Railway cron-schedule service — the process schedules itself).
 
-- Variables: `DATA_PLATFORM_URL` (the data-platform on the private network, `http://data-platform:8001`), `PIPELINE_API_TOKEN` (must match the data-platform's), `DATABASE_URL` (`${{Postgres.DATABASE_URL}}`, the private URL, for events), `FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN` (references to the backend's variables of those names), `BACKEND_INTERNAL_URL` (a reference to the data-platform's), optionally `HEARTBEAT_URL` and `LOG_LEVEL`.
+- Variables: `DATA_PLATFORM_URL` (the data-platform on the private network, `http://data-platform:8001`), `PIPELINE_API_TOKEN` (must match the data-platform's), `DATABASE_URL` (`${{Postgres.DATABASE_URL}}`, the private URL, for events), `FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN` (references to the backend's variables of those names), `BACKEND_INTERNAL_URL` (a reference to the data-platform's), `RESTATE_INGRESS_URL` once the game nights are the flows', optionally `HEARTBEAT_URL` and `LOG_LEVEL`.
 - Health check: `GET /health` on Railway's `PORT` (the service falls back to it when `HTTP_PORT` is unset). Always `200` while the process runs, so a failing check means the process is down, not degraded.
 - Alerts: none from this service — see **Alerting**. The project webhook for failed, crashed and out-of-memory deploys points at the data-platform's `/v1/webhooks/railway`.
 - Restart policy: always. On `SIGTERM` the scheduler stops accepting ticks, in-flight runs get `DRAIN_TIMEOUT` to finish, then the HTTP server closes.
@@ -382,7 +386,9 @@ Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.live-
 Restate runs the work that touches several services as durable flows: each step's result is
 saved before the next line runs, and a flow that has to wait (until a pickup's time, say) holds a
 timer in Restate instead of a row on the event bus. The plan is Backboard row `restate-flows`. So far:
-every scheduled pickup, every stream lane, and everything a user asks Dime to do at a time.
+every scheduled pickup, every stream lane, everything a user asks Dime to do at a time, and the game nights
+(the post-game work, the morning after it, the jobs that come round by the calendar and the pricing engine's
+reruns).
 
 ```
 the desk ── POST /teams/{id}/pickups ──► backend (checks it, takes an id from the table's sequence)
@@ -395,16 +401,21 @@ the desk ── POST /teams/{id}/pickups ──► backend (checks it, takes an 
                                                                                      ▼ still pending: "fire" again at its retry time; ended: cleared
 ```
 
-| Object | Key | Commands (the backend sends them) | What `fire`, its timer, does |
+| Object | Key | Commands (the backend sends them, but for the two that say otherwise) | What `fire`, its timer, does |
 |---|---|---|---|
 | `Pickup` ([`pickup.go`](internal/flows/pickup.go)) | a pickup's id | `schedule`, `cancel` | one attempt at the pickup |
 | `Lane` ([`lane.go`](internal/flows/lane.go)) | a team's id | `start`, `change` (pause, resume, stop, where its owner hears of it) | the team's due decisions, all together; a switch is a pickup, whose own object is sent its time |
 | `Ask` ([`ask.go`](internal/flows/ask.go)) | a team's id | `schedule`, `cancel`, `look` (a check-in on the team ended: the asks waiting for it can go) | starts the team's asks that are due |
-| `Timers` ([`timers.go`](internal/flows/timers.go)) | `rows` | none: `restore` is called by this service when it starts, or by hand | reads every timer the rows call for and sends each object its time |
+| `Night` ([`night.go`](internal/flows/night.go)) | a game night's date | `state`, from the clock: every game final or not, and when box scores last went into the game log | one look at the night: runs the next post-game pipeline |
+| `Morning` ([`morning.go`](internal/flows/morning.go)) | a day's date | none: the flows send it its time | one look at the day's rankings: the projection and boards, then the scores, then the analyst |
+| `Calendar` ([`calendar.go`](internal/flows/calendar.go)) | a job: `day-turn`, `data-quality`, `preseason-market`, `playoffs`, `question-retention` | none | runs the job, and times the next |
+| `Engine` ([`engine.go`](internal/flows/engine.go)) | `nba` | `poke` (unsigned), from the clock and the flows | the pricing engine prices again, and the night's new prices are kept |
+| `Timers` ([`timers.go`](internal/flows/timers.go)) | `rows` (the backend's), `game-nights` (the data platform's) | none: `restore` is called by this service when it starts, or by hand | reads every timer the rows call for and sends each object its time |
 
 One handler runs at a time per key, so a cancel waits for a running attempt. The steps are the backend's
-routes (`/v1/internal/flows/...`, pipeline token): every business outcome is a 200 answer that says when
-the object is due next, so a step is tried again only when the call itself failed: three tries for a cancel,
+and the data platform's routes (`/v1/internal/flows/...`, pipeline token): every business outcome is a 200
+answer that says when the object is due next, so a step is tried again only when the call itself failed: three
+tries for a cancel,
 backoff up to six hours for a pickup's write, and twelve seconds for a lane's or an ask's (past its caller's
 wait the step would only answer `late`; the object then looks again soon, since it can't know whether the
 write got in). A timer's look is one call: one that fails (the backend down, or refusing the call) is
@@ -421,8 +432,10 @@ database says whether it got in. So the desk and the object always agree.
 **What the timers are is written in the database.** Each time the service starts, once Restate lists it, it
 calls `Timers/rows/restore`: the backend lists every pending pickup, active lane and waiting ask with its
 time (`/v1/internal/flows/timers`), and each object is sent its own, which it keeps unless it already holds
-one as soon. So a row stored outside the flows, moved by hand, or lost with Restate's storage is timed again
-by the next deploy at the latest, and at once by calling `Timers` / `rows` / `restore` in Restate's UI.
+one as soon. `Timers/game-nights/restore` does the same with the data platform's list (its route of the same
+path): every night, morning and calendar job that has a time. So a row stored outside the flows, moved by hand,
+or lost with Restate's storage is timed again by the next deploy at the latest, and at once by calling `Timers` /
+`rows` (or `game-nights`) / `restore` in Restate's UI.
 
 **When this service is down**, Restate keeps what comes due and tries again until it is back, at most 30
 seconds apart (`persistent` in [`objects.go`](internal/flows/objects.go)). Restate's own rule would give up
@@ -438,6 +451,9 @@ lists it, the process exits with an error and Railway starts it again.
 |---|---|---|
 | `BACKEND_INTERNAL_URL` | required | The backend's private URL (`http://${{api.RAILWAY_PRIVATE_DOMAIN}}:${{api.PORT}}`). |
 | `PIPELINE_API_TOKEN` | required | The bearer the step routes take (a reference to the api's). |
+| `DATA_PLATFORM_URL` | — | The data platform's private URL (`http://data-platform:8001`): the looks, and where every run is reported. Without it or the next one, the game nights are not served (a warning at startup says so). |
+| `FEATURES_SERVER_ENDPOINT` | — | The features service's private URL (the pricing engine), as the backend has it. |
+| `FEATURES_TOKEN` | — | Its bearer, as the backend has it. |
 | `RESTATE_ADMIN_URL` | — | Restate's admin API (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:9070`). Unset: no registration. |
 | `RESTATE_INGRESS_URL` | the admin API's host, port 8080 | Restate's ingress, where it asks for the timers to be restored. |
 | `FLOWS_SELF_URL` | `http://$RAILWAY_PRIVATE_DOMAIN:$PORT` | This service, as Restate reaches it. |
@@ -455,12 +471,13 @@ Who can do what on the private network. Restate has no authentication of its own
 its admin API (by design: its docs leave that to the network), and Railway's private network reaches
 every service in the project. So the checks are ours:
 
-- A command (a pickup's `schedule`, a lane's `start`) runs only when the backend signed it: the
-  `x-cv-command` header is `v1=` and the HMAC-SHA256, under the pipeline token, of
-  `{Object}/{key}/{handler}`, a newline and the body as sent (`internal/flows/command.go`). Anything else is
+- A command (a pickup's `schedule`, a lane's `start`, a night's `state`) runs only when the backend or the
+  clock signed it: the `x-cv-command` header is `v1=` and the HMAC-SHA256, under the pipeline token, of
+  `{Object}/{key}/{handler}`, a newline and the body as sent (`internal/ingress`). Anything else is
   a terminal 401 before any step, so a service without the token can't reach the step routes through flows.
-  What the flows send each other (`fire`, `time`, `drop`) is private to Restate. `Timers`' `restore` is
-  open: all it can do is set the timers to what the database says.
+  What the flows send each other (`fire`, `time`, `drop`) is private to Restate. `Timers`' `restore` and
+  `Engine`'s `poke` are open: all the first can do is set the timers to what the database says, and all the second
+  can do is have the engine price from it.
 - flows serves only what Restate signed (request identity, above), so a call that skips Restate can't
   run a handler either.
 - The admin API (9070: registering deployments, the UI, the object state) has no credential. A peer
@@ -479,10 +496,10 @@ at the same address, so it replays its journal on the new build. A change to the
 a handler's steps is a new handler under a new name, with the old one kept until nothing in flight uses it.
 
 The messages: what a command and a step take and answer, the outcomes, and the names and routes both
-services use are the backend's contract. The backend's own models are the source; the type registry
-([court-vision/typestry](https://github.com/court-vision/typestry), whose README has the rules for a change)
-generates the Go package this service imports, `github.com/court-vision/typestry/go/backend`, pinned in
-`go.mod` to a commit:
+services use are the backend's contract, and the data platform's for the game nights. Their own models are the
+source; the type registry ([court-vision/typestry](https://github.com/court-vision/typestry), whose README has the
+rules for a change) generates the Go packages this service imports,
+`github.com/court-vision/typestry/go/backend` and `go/dataplatform`, pinned in `go.mod` to a commit:
 
 ```bash
 go get github.com/court-vision/typestry/go@<commit> && go mod tidy
@@ -501,7 +518,63 @@ where it sends the commands; without it in production it refuses them.
 
 Locally: `go test ./internal/flows/` runs the unit tests; with `RESTATE_SERVER_BIN` set to a
 `restate-server` binary (the npm package `@restatedev/restate-server-linux-x64`, as CI fetches it)
-it also runs the objects end to end against a fake backend.
+it also runs the objects end to end against a fake backend, data platform and engine.
+
+### The game nights
+
+```
+ live-stats answer (data.night) ──► clock ── state ──► Night/{date} ── a look at a time ──► data platform
+                                                        │      │        POST /v1/internal/flows/nights/{date}/look
+                   a final box score is in the game log │      │ the game logs are stored
+                                                        ▼      ▼
+      verdicts, notes, the schedule, ─── poke ──► Engine/nba   Morning/{next day} ── a look at a time ──► .../mornings/{day}/look
+      teams, projections (the clock's events)       │  ▲            ▲
+                                                    │  └── poke ────┴── time ── Calendar/day-turn, 3 AM ET
+                                                    ▼
+                               features /v1/rerun, then the data platform's /v1/internal/night-prices
+```
+
+A **look** is one call that does one thing (runs one post-game pipeline, or one step of the morning). Its answer
+says what it did, when the object looks next (now, while there is more; nothing, once it is done), whether what
+the pricing engine reads has moved, and the times it sets for other objects. The data platform decides all of
+that from its own tables. The object keeps the time, and for a night the data platform's notes on it (`memory`:
+final, game logs stored, the batch that is running). A pipeline that failed is an answer like any other, with the
+time it is tried again; a call that fails is the usual miss, 30 seconds out and doubling.
+
+- **The night's state** goes from the clock to `Night/{date}/state` whenever it reads differently from the last
+  one Restate took: signed, and off the live-stats job's path. One that didn't get through is kept
+  and sent again until it does. It is a state, not a change: a clock that starts anew sends it once more and nothing happens, also
+  once the night is closed, since a closed night keeps `memory`, `lines_at` and `closed`.
+- **Pokes of the engine** that come within about two seconds are one run, and one that comes during a run sets
+  another. A run the engine doesn't answer is timed again. When it published new prices, the same run has the data
+  platform keep the night's: three tries, after which the failure is logged and the rerun stands, and never before
+  `rest_until`, which that answer sets and the object keeps.
+- **Every run is reported** to the data platform (`/v1/internal/cron/job-runs`) under the job's name, as the
+  clock's are: `post-game` (Night), `daily-rankings` (Morning), a calendar job's own name, `engine-rerun`,
+  `night-prices`, and for the teams `scheduled-pickups`, `stream-lanes` and `dime-asks`. Each call is a run, so one
+  night is several of `post-game`. `success` means that the look was answered; a pipeline that failed inside it
+  is the data platform's to alert on.
+- **A look may be long**: 10 minutes for a night or a calendar job, 17 for a morning, whose last step is the
+  analyst's run. One cut off by a deploy of this service is asked for again by the new build, and the data
+  platform answers that it is running and when to look back.
+
+**Moving over, and back.** Three services' variables do it, on a day without games or with few, once the night before
+is closed and its morning done, and not between 3 and 7 AM ET (the day turns and the morning check runs then):
+
+1. `flows` gets `DATA_PLATFORM_URL`, `FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN`. It then serves the four objects
+   and reads their timers. Go on once its log says `timers read back from the database` for the list `game-nights`.
+2. `data-platform` gets `RESTATE_INGRESS_URL`: the dashboard's button pokes the engine's object.
+3. `clock` gets `RESTATE_INGRESS_URL`: it stops running their jobs and says where the night stands.
+
+Between 1 and 3 both run the same work, so be quick: what one did the other finds done, but the morning check
+(`data-quality`) would run, and mail, twice.
+
+To go back, unset the flows' three, then the clock's variable, then the data platform's: for a moment nobody runs the
+work, which the clock's jobs then find still to do. A timer that comes due while the four objects aren't served waits
+in Restate until they are again, and its look asks the data platform what is due at that time. The jobs that only have due events need theirs: `post-game`'s come
+with the next night, but `playoffs.due` and `preseason_market.due` are deleted 14 days past their time, so after a
+longer stay set each due once, as backend migration 0075 did
+(`SELECT ops.emit_due('playoffs.due', '{}'::jsonb, now())`).
 
 ## Logging
 

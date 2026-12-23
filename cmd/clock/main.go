@@ -10,6 +10,7 @@ import (
 
 	"gofer/internal/config"
 	"gofer/internal/events"
+	"gofer/internal/ingress"
 	"gofer/internal/jobs"
 	"gofer/internal/logger"
 	"gofer/internal/pipeline"
@@ -52,7 +53,7 @@ func main() {
 	var features *pipeline.Client
 	if cfg.FeaturesURL != "" {
 		features = client.WithTarget(cfg.FeaturesURL, cfg.FeaturesToken)
-	} else {
+	} else if cfg.RestateIngressURL == "" { // the flows call it themselves
 		log.Warn().Str("event", "engine_rerun_off").Msg("FEATURES_SERVER_ENDPOINT is not set: the engine-rerun job is not registered")
 	}
 	// The backend API: Dime's check-ins and events, the late-scratch swap and
@@ -80,10 +81,27 @@ func main() {
 	// that job's beat.
 	plays := jobs.NewPlaysReader(client, rep, playsToWire, log)
 	go plays.Run(liveCtx)
-	targets := jobs.Targets{Features: features, API: api, Live: func(answer string) {
+	targets := jobs.Targets{Features: features, API: api}
+	// The durable flows: with Restate's address the game nights are theirs. The clock
+	// tells them where the night stands (off the job's path too) and what else the
+	// pricing engine reads has changed; without it the clock runs that work itself.
+	nightToFlows := func(string) {}
+	if cfg.RestateIngressURL != "" {
+		targets.Flows = ingress.New(cfg.RestateIngressURL, cfg.PipelineAuth)
+		nights := ingress.NewNights(targets.Flows, log)
+		go nights.Run(liveCtx)
+		nightToFlows = nights.Offer
+		log.Info().Str("event", "game_nights_in_flows").Str("restate", cfg.RestateIngressURL).
+			Msg("the game nights are the flows': their jobs are not registered here")
+	} else {
+		log.Info().Str("event", "game_nights_here").
+			Msg("RESTATE_INGRESS_URL is not set: this clock runs the game nights' jobs itself")
+	}
+	targets.Live = func(answer string) {
 		sheetToWire(answer)
 		plays.Offer(answer)
-	}}
+		nightToFlows(answer)
+	}
 	for _, def := range jobs.RegisterAll(client, targets, rep, log) {
 		if err := sched.Register(def); err != nil {
 			log.Fatal().Err(err).Str("job", def.Name).Msg("failed to register job")

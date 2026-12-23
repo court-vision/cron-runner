@@ -23,10 +23,15 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"gofer/internal/ingress"
+	"gofer/internal/reporter"
+
 	"github.com/court-vision/typestry/go/backend"
+	"github.com/court-vision/typestry/go/dataplatform"
 	"github.com/mr-tron/base58"
 	"github.com/restatedev/sdk-go/server"
 	"github.com/rs/zerolog"
@@ -34,7 +39,7 @@ import (
 
 const (
 	testToken = "test-token"
-	ingress   = "http://127.0.0.1:8080"
+	ingressAt = "http://127.0.0.1:8080"
 	admin     = "http://127.0.0.1:9070"
 	flowsAddr = "127.0.0.1:19080"
 )
@@ -47,9 +52,13 @@ func TestEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	fake := newFakeBackend(testToken)
-	stub := httptest.NewServer(fake)
+	// The backend, the data platform and the features service
+	fake, platform, engine := newFakeBackend(testToken), newFakeBackend(testToken), newFakeBackend("features-token")
+	stub, platformStub, engineStub := httptest.NewServer(fake), httptest.NewServer(platform), httptest.NewServer(engine)
 	defer stub.Close()
+	defer platformStub.Close()
+	defer engineStub.Close()
+	platform.answers(jobRuns, struct{}{}) // takes the reports from the start
 
 	base := t.TempDir()
 	keyFile, identity := identityKey(t, base) // Restate signs with it, as in production
@@ -73,12 +82,18 @@ func TestEndToEnd(t *testing.T) {
 		}
 	}()
 
-	steps, retry := NewBackend(stub.URL, testToken), Retry{First: time.Second, Max: 2 * time.Second}
+	reports := reporter.New(platformStub.URL, testToken, zerolog.Nop())
+	steps, retry := NewBackend(stub.URL, testToken, reports), Retry{First: time.Second, Max: 2 * time.Second}
+	looks, features := NewDataPlatform(platformStub.URL, testToken, reports), NewFeatures(engineStub.URL, "features-token", reports)
 	handler, err := server.NewRestate().
 		Bind(Pickup{Backend: steps, Retry: retry}.Definition()).
 		Bind(Lane{Backend: steps, Retry: retry}.Definition()).
 		Bind(Ask{Backend: steps, Retry: retry}.Definition()).
-		Bind(Timers{Backend: steps, Retry: retry, Again: 2 * time.Second}.Definition()).
+		Bind(Timers{Backend: steps, DataPlatform: looks, Retry: retry, Again: 2 * time.Second}.Definition()).
+		Bind(Night{DataPlatform: looks, Retry: retry}.Definition()).
+		Bind(Morning{DataPlatform: looks, Retry: retry}.Definition()).
+		Bind(Calendar{DataPlatform: looks, Backend: steps, Retry: retry}.Definition()).
+		Bind(Engine{Features: features, DataPlatform: looks, Retry: retry}.Definition()).
 		WithIdentityV1(identity).Handler()
 	if err != nil {
 		t.Fatal(err)
@@ -87,14 +102,22 @@ func TestEndToEnd(t *testing.T) {
 	go func() { _ = srv.ListenAndServe() }()
 	defer func() { srv.Close() }()
 	if !(Register{AdminURL: admin, SelfURL: "http://" + flowsAddr, Log: zerolog.Nop(),
-		Want:  Handlers(),
+		Want:  Services{Backend: steps, DataPlatform: looks, Features: features}.Handlers(),
 		First: 500 * time.Millisecond, Every: 500 * time.Millisecond, Attempts: 60}).Run(ctx) {
 		t.Fatal("flows never registered with Restate")
 	}
-	t.Run("Pickup", func(t *testing.T) { pickupEndToEnd(t, fake) })
-	t.Run("Lane", func(t *testing.T) { laneEndToEnd(t, fake) })
-	t.Run("Ask", func(t *testing.T) { askEndToEnd(t, fake) })
-	t.Run("Timers", func(t *testing.T) { timersEndToEnd(t, fake) })
+	// Together, since most of each is waiting for a timer; the outage below needs the service to itself.
+	t.Run("the objects", func(t *testing.T) {
+		for name, test := range map[string]func(*testing.T){
+			"Pickup":      func(t *testing.T) { pickupEndToEnd(t, fake) },
+			"Lane":        func(t *testing.T) { laneEndToEnd(t, fake) },
+			"Ask":         func(t *testing.T) { askEndToEnd(t, fake) },
+			"Timers":      func(t *testing.T) { timersEndToEnd(t, fake) },
+			"game nights": func(t *testing.T) { gameNightsEndToEnd(t, platform, engine) },
+		} {
+			t.Run(name, func(t *testing.T) { t.Parallel(); test(t) })
+		}
+	})
 
 	t.Run("a timer that comes due while this service is down fires once it is back", func(t *testing.T) {
 		id := newID()
@@ -109,10 +132,12 @@ func TestEndToEnd(t *testing.T) {
 	})
 }
 
-var lastID = time.Now().Unix() % 100000 * 10
+var lastID atomic.Int64
+
+func init() { lastID.Store(time.Now().Unix() % 100000 * 10) }
 
 // newID is a key no other test uses.
-func newID() string { lastID++; return fmt.Sprint(lastID) }
+func newID() string { return fmt.Sprint(lastID.Add(1)) }
 
 func pickupEndToEnd(t *testing.T, fake *fakeBackend) {
 	t.Run("stored then made at its time, with a retry", func(t *testing.T) {
@@ -239,16 +264,16 @@ func pickupEndToEnd(t *testing.T, fake *fakeBackend) {
 		for _, signature := range []string{
 			"",      // none
 			"v1=00", // made up
-			SignCommand("other", backend.PickupObject, id, "schedule", raw),       // another key
-			SignCommand(testToken, backend.PickupObject, id+"1", "schedule", raw), // another pickup's
-			SignCommand(testToken, backend.PickupObject, id, "cancel", raw),       // another command's
+			ingress.SignCommand("other", backend.PickupObject, id, "schedule", raw),       // another key
+			ingress.SignCommand(testToken, backend.PickupObject, id+"1", "schedule", raw), // another pickup's
+			ingress.SignCommand(testToken, backend.PickupObject, id, "cancel", raw),       // another command's
 		} {
 			if status, out := send(t, id, "schedule", raw, "", signature); status == http.StatusOK {
 				t.Fatalf("signature %q accepted: %s", signature, out)
 			}
 		}
 		other, _ := json.Marshal(scheduleCmd(10, time.Minute)) // a signature for another body
-		if status, _ := send(t, id, "schedule", raw, "", SignCommand(testToken, backend.PickupObject, id, "schedule", other)); status == http.StatusOK {
+		if status, _ := send(t, id, "schedule", raw, "", ingress.SignCommand(testToken, backend.PickupObject, id, "schedule", other)); status == http.StatusOK {
 			t.Fatal("a signature for another body accepted")
 		}
 		if got := fake.callsFor(id); len(got) != 0 {
@@ -287,7 +312,9 @@ func pickupEndToEnd(t *testing.T, fake *fakeBackend) {
 	t.Run("the handlers flows send each other are not reachable from outside", func(t *testing.T) {
 		id := newID()
 		for object, handlers := range map[string][]string{backend.PickupObject: {fireHandler, timeHandler, dropHandler},
-			backend.LaneObject: {fireHandler, timeHandler}, backend.AskObject: {fireHandler, timeHandler}, TimersObject: {fireHandler}} {
+			backend.LaneObject: {fireHandler, timeHandler}, backend.AskObject: {fireHandler, timeHandler}, TimersObject: {fireHandler},
+			dataplatform.NightObject: {fireHandler, timeHandler}, MorningObject: {fireHandler, timeHandler},
+			CalendarObject: {fireHandler, timeHandler}, dataplatform.EngineObject: {fireHandler}} {
 			for _, handler := range handlers {
 				body := []byte(nil)
 				if handler == timeHandler {
@@ -331,7 +358,7 @@ func call(t *testing.T, id, handler string, body any, key string) backend.Pickup
 func callOn[A any](t *testing.T, object, id, handler string, body any, key string) A {
 	t.Helper()
 	raw, _ := json.Marshal(body)
-	status, out := sendTo(t, object, id, handler, raw, key, SignCommand(testToken, object, id, handler, raw))
+	status, out := sendTo(t, object, id, handler, raw, key, ingress.SignCommand(testToken, object, id, handler, raw))
 	if status != http.StatusOK {
 		t.Fatalf("%s %s %s: %d %s", object, handler, id, status, out)
 	}
@@ -351,7 +378,7 @@ func send(t *testing.T, id, handler string, raw []byte, key, signature string) (
 
 func sendTo(t *testing.T, object, id, handler string, raw []byte, key, signature string) (int, []byte) {
 	t.Helper()
-	req, _ := http.NewRequest(http.MethodPost, ingress+"/"+object+"/"+id+"/"+handler, bytes.NewReader(raw))
+	req, _ := http.NewRequest(http.MethodPost, ingressAt+"/"+object+"/"+id+"/"+handler, bytes.NewReader(raw))
 	if len(raw) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -359,7 +386,7 @@ func sendTo(t *testing.T, object, id, handler string, raw []byte, key, signature
 		req.Header.Set("idempotency-key", key)
 	}
 	if signature != "" {
-		req.Header.Set(CommandHeader, signature)
+		req.Header.Set(ingress.CommandHeader, signature)
 	}
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {

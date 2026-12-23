@@ -21,8 +21,15 @@ type Config struct {
 	// caller (Unsigned), for a local run only.
 	IdentityKeys []string
 	Unsigned     bool
-	LogLevel     string
-	LogJSON      bool
+	// DATA_PLATFORM_URL, FEATURES_SERVER_ENDPOINT and FEATURES_TOKEN: the data platform's
+	// step routes, which take Token too, and the pricing engine. Without both addresses
+	// this service has no game nights (GameNights). With the data platform's, the runs
+	// of the flows' jobs are reported to it.
+	DataPlatformURL string
+	FeaturesURL     string
+	FeaturesToken   string
+	LogLevel        string
+	LogJSON         bool
 }
 
 // LoadConfig reads the settings with getenv (os.Getenv in main).
@@ -35,6 +42,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SelfURL:    getenv("FLOWS_SELF_URL"),
 		LogLevel:   or(getenv("LOG_LEVEL"), "info"),
 		LogJSON:    getenv("LOG_JSON") != "false",
+
+		DataPlatformURL: getenv("DATA_PLATFORM_URL"),
+		FeaturesURL:     getenv("FEATURES_SERVER_ENDPOINT"),
+		FeaturesToken:   getenv("FEATURES_TOKEN"),
 	}
 	keys := strings.TrimSpace(getenv("RESTATE_IDENTITY_KEYS"))
 	if strings.EqualFold(keys, "off") {
@@ -65,7 +76,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			"off serves unsigned requests, for a local run only)")
 	}
 	for name, raw := range map[string]string{"BACKEND_INTERNAL_URL": cfg.BackendURL, "RESTATE_ADMIN_URL": cfg.AdminURL,
-		"RESTATE_INGRESS_URL": cfg.IngressURL, "FLOWS_SELF_URL": cfg.SelfURL} {
+		"RESTATE_INGRESS_URL": cfg.IngressURL, "FLOWS_SELF_URL": cfg.SelfURL, "DATA_PLATFORM_URL": cfg.DataPlatformURL,
+		"FEATURES_SERVER_ENDPOINT": cfg.FeaturesURL} {
 		if raw == "" {
 			continue
 		}
@@ -75,6 +87,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	return cfg, nil
 }
+
+// GameNights says whether this service runs the game nights (Night, Morning,
+// Calendar and Engine): it has the address of each service they call.
+func (c Config) GameNights() bool { return c.DataPlatformURL != "" && c.FeaturesURL != "" }
 
 func or(v, fallback string) string {
 	if v == "" {

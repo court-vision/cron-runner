@@ -1,6 +1,7 @@
 // Package flows holds the durable flows that run on Restate (Backboard row
-// restate-flows): the Pickup, Lane and Ask objects, and Timers, which sets their
-// timers again from the database.
+// restate-flows): a team's (the Pickup, Lane and Ask objects), a game night's
+// (Night, Morning, Calendar and Engine), and Timers, which sets their timers
+// again from the database.
 //
 // A pickup is a command. The backend checks it against the board and the pool,
 // takes an id from the table's sequence, and calls Pickup/{id}/schedule through
@@ -16,38 +17,49 @@
 // when it is due next, and the object sends fire to itself again for then. A row
 // that ended clears the object. An attempt the backend doesn't answer (down, or
 // refusing the call) is timed again for later, 30 seconds out and doubling to five
-// minutes, as long as it keeps failing: a pickup has no other clock, so its timer is never dropped while the row may still be pending. The backend
-// settles a row past its deadline at the first attempt it answers.
+// minutes, as long as it keeps failing: a pickup has no other clock, so its timer is
+// never dropped while the row may still be pending. The backend settles a row past
+// its deadline at the first attempt it answers.
 //
 // cancel is a command too: the backend's cancel route marks the row, and the
 // object cancels the timer it kept, by the invocation id it saved, so nothing
 // fires for a cancelled pickup.
 //
+// A game night is a chain of looks. The clock says where the night stands, from
+// each live-stats answer; its last final starts the Night's timer (night.go), and
+// from there each look has the data platform do one thing and answers when the next
+// is, whether the pricing engine should price again (engine.go) and which other
+// objects now have a time: the Morning after it (morning.go). What comes round by
+// the calendar is an object too (calendar.go). So each pipeline is a step that is
+// tried again on its own, nothing has to notice that the one before it is done, and
+// an object's state says what it waits for. The four are served once this service
+// has the data platform's and the features service's addresses (Services).
+//
 // Restate's ingress takes calls from anything on the private network, so the
-// commands run only when the backend signed them (command.go); the handlers the
-// flows send each other are private to Restate. Restate signs what it sends to
-// this service in turn (request identity), so a call that skips Restate is
-// refused too.
+// commands run only when one of our services signed them (command.go); the handlers
+// the flows send each other are private to Restate. The two that take a call from
+// anyone, Timers' restore and Engine's poke, can only have the database read again.
+// Restate signs what it sends to this service in turn (request identity), so a call
+// that skips Restate is refused too.
 //
 // One handler runs at a time per object (a Virtual Object), so a cancel waits
 // for an attempt that is running and never races it. That is also why a timer's
 // look makes one call and never retries it in place: every wait between tries is
 // a delayed message, so the object is free for a command the moment a call ends.
 //
-// Deploys: most handlers last seconds to a few minutes, but schedule's write
-// can retry for up to six hours, so an invocation can outlive a deploy. Each
-// build registers again at the same address (force), and Restate retries an
-// invocation at its deployment's address, so an unfinished one replays its
-// journal on the new build. Hence the rule: a change to the order, names or
-// inputs of a handler's steps (its Runs, sends, state calls) is a new handler
-// under a new name (fire_v2), with the old one kept until nothing in flight
-// uses it.
+// Deploys: most handlers last seconds to a few minutes, but a look at a morning may
+// run for 17 and schedule's write can retry for up to six hours, so an invocation
+// can outlive a deploy. Each build registers again at the same address (force), and
+// Restate retries an invocation at its deployment's address, so an unfinished one
+// replays its journal on the new build. Hence the rule: a change to the order, names
+// or inputs of a handler's steps (its Runs, sends, state calls) is a new handler
+// under a new name (fire_v2), with the old one kept until nothing in flight uses it.
 //
-// The commands, the steps' answers and the steps' routes are the backend's
-// contract: its own models, which the type registry (court-vision/typestry) turns
-// into the Go package this imports. An answer goes back to the backend as the
-// struct reads it, so a field added to one arrives once go.mod pins a contract
-// that has it. A message only gains fields that may be missing, so one an older
+// The commands, the steps' answers and the steps' routes are the backend's and the
+// data platform's contracts: their own models, which the type registry
+// (court-vision/typestry) turns into the Go packages this imports. An answer goes
+// back to the backend as the struct reads it, so a field added to one arrives once
+// go.mod pins a contract that has it. A message only gains fields that may be missing, so one an older
 // build journaled still reads.
 package flows
 

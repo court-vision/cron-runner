@@ -2,6 +2,8 @@ package flows
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"gofer/internal/reporter"
+
 	"github.com/court-vision/typestry/go/backend"
+	"github.com/court-vision/typestry/go/dataplatform"
 	restate "github.com/restatedev/sdk-go"
+	"github.com/rs/zerolog"
 )
 
 const wemby = 5104157 // Victor Wembanyama's ESPN id
@@ -25,7 +31,7 @@ func TestAStepSendsTheTokenAndReadsTheAnswer(t *testing.T) {
 	fake := newFakeBackend("tok")
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
-	b := NewBackend(srv.URL+"/", "tok")
+	b := NewBackend(srv.URL+"/", "tok", nil)
 
 	got, err := b.WritePickup(context.Background(), "41", scheduleCmd(21, time.Hour))
 	if err != nil || got.Outcome != backend.PickupOutcomeStored || rowOf(got).ID != "41" || got.DueAt == nil {
@@ -44,18 +50,166 @@ func TestAStepSendsTheTokenAndReadsTheAnswer(t *testing.T) {
 	}
 }
 
-// Each object serves every command the backend sends it, and what the flows send
+// Each object serves every command our services send it, and what the flows send
 // each other: no more and no fewer, since registration waits for exactly these.
-func TestTheObjectsServeTheBackendsCommands(t *testing.T) {
-	objects := Objects(NewBackend("http://backend", "tok"))
-	if len(objects) != len(Handlers()) {
-		t.Fatalf("%d objects served, %d registered", len(objects), len(Handlers()))
-	}
-	for _, def := range objects {
-		served := slices.Sorted(maps.Keys(def.Handlers()))
-		if want := Handlers()[def.Name()]; !slices.Equal(served, slices.Sorted(slices.Values(want))) {
-			t.Fatalf("%s serves %v, want %v", def.Name(), served, want)
+// Without the data platform's and the engine's addresses the game nights' four aren't
+// there, nor is their list of timers asked for.
+func TestTheObjectsServeTheirCommands(t *testing.T) {
+	cfg := Config{BackendURL: "http://backend", Token: "tok"}
+	team := []string{"Ask", "Lane", "Pickup", "Timers"}
+	for _, c := range []struct {
+		platform, features string
+		want               []string
+		lists              []string
+	}{
+		{"", "", team, []string{"rows"}},
+		{"http://data", "", team, []string{"rows"}},
+		{"", "http://features", team, []string{"rows"}},
+		{"http://data", "http://features", []string{"Ask", "Calendar", "Engine", "Lane", "Morning", "Night", "Pickup", "Timers"},
+			[]string{"rows", "game-nights"}},
+	} {
+		cfg.DataPlatformURL, cfg.FeaturesURL = c.platform, c.features
+		services := Connect(cfg, zerolog.Nop())
+		if got := slices.Sorted(maps.Keys(services.Handlers())); !slices.Equal(got, c.want) {
+			t.Fatalf("%+v: registers %v, want %v", c, got, c.want)
 		}
+		var served []string
+		for _, def := range services.Objects() {
+			served = append(served, def.Name())
+			handlers := slices.Sorted(maps.Keys(def.Handlers()))
+			if want := services.Handlers()[def.Name()]; !slices.Equal(handlers, slices.Sorted(slices.Values(want))) {
+				t.Fatalf("%s serves %v, want %v", def.Name(), handlers, want)
+			}
+		}
+		if slices.Sort(served); !slices.Equal(served, c.want) {
+			t.Fatalf("%+v: serves %v, want %v", c, served, c.want)
+		}
+		if got := services.TimerLists(); !slices.Equal(got, c.lists) {
+			t.Fatalf("%+v: restores %v, want %v", c, got, c.lists)
+		}
+	}
+}
+
+// What a run of a job came to goes to the data platform under the job's name; the
+// steps of a command, and reading the timers, are nobody's job.
+func TestAStepThatIsAJobsRunIsReported(t *testing.T) {
+	platform, others := newFakeBackend("tok"), newFakeBackend("tok")
+	here, there := httptest.NewServer(platform), httptest.NewServer(others)
+	defer here.Close()
+	defer there.Close()
+	platform.answers(jobRuns, struct{}{})
+	services := Connect(Config{BackendURL: there.URL, Token: "tok", DataPlatformURL: here.URL + "/", FeaturesURL: there.URL,
+		FeaturesToken: "tok"}, zerolog.Nop())
+	ctx, look := context.Background(), dataplatform.Look{}
+
+	platform.answers(dataplatform.LookAtNightPath("2026-12-22"), dataplatform.LookAnswer{Did: "stored the game logs"})
+	platform.answers(dataplatform.LookAtMorningPath("2026-12-23"), http.StatusBadGateway)
+	platform.answers(dataplatform.LookAtCalendarPath("playoffs"), dataplatform.LookAnswer{Did: "nothing yet"})
+	platform.answers(dataplatform.KeepNightPricesPath(), dataplatform.NightPricesKept{Kept: 4})
+	platform.answers(dataplatform.ReadTimersPath(), dataplatform.Timers{Timers: []dataplatform.Timer{}})
+	others.answers("/v1/rerun", bare(`{"refreshed":{"outcome":"rerun","players":3}}`))
+	others.answers(backend.DecideLanesPath("7"), backend.LaneAnswer{Outcome: backend.LaneOutcomeLooked})
+	others.answers(backend.RunAsksPath("7"), backend.AskAnswer{Outcome: backend.AskOutcomeLooked})
+	others.answers(backend.RedactOldQuestionsPath(), backend.RetentionAnswer{Redacted: 1, DueAt: time.Now()})
+	others.answers(backend.StoreAskPath("7"), backend.AskAnswer{Outcome: backend.AskOutcomeStored})
+
+	_, _ = services.DataPlatform.LookAtNight(ctx, "2026-12-22", look)
+	_, _ = services.DataPlatform.LookAtMorning(ctx, "2026-12-23", look)
+	_, _ = services.DataPlatform.LookAtCalendar(ctx, "playoffs", look)
+	_, _ = services.DataPlatform.KeepNightPrices(ctx)
+	_, _ = services.DataPlatform.ReadTimers(ctx)
+	if ran, err := services.Features.Rerun(ctx); err != nil || !ran.NewPrices {
+		t.Fatalf("rerun = %+v, %v", ran, err)
+	}
+	_, _ = services.Backend.AttemptPickup(ctx, "41")
+	_, _ = services.Backend.DecideLanes(ctx, "7")
+	_, _ = services.Backend.RunAsks(ctx, "7")
+	_, _ = services.Backend.RedactOldQuestions(ctx)
+	_, _ = services.Backend.StoreAsk(ctx, "7", backend.ScheduleAsk{})
+
+	want := map[string]string{"post-game": "success 200", "daily-rankings": "failure 502", "playoffs": "success 200",
+		"night-prices": "success 200", "engine-rerun": "success 200", "scheduled-pickups": "success 200", "stream-lanes": "success 200",
+		"dime-asks": "success 200", "question-retention": "success 200"}
+	var got map[string]string
+	for range 100 {
+		if got = reported(t, platform); len(got) == len(want) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("reported %v\nwant %v", got, want)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(platform.askedOf(jobRuns)); n != len(want) {
+		t.Fatalf("%d reports, want %d", n, len(want))
+	}
+}
+
+// An answer that can't be read is a run that failed: tried again by the flow, and
+// reported as one, or a job that never gets an answer would look well.
+func TestAnAnswerThatCantBeReadIsAFailedRun(t *testing.T) {
+	platform := newFakeBackend("tok")
+	srv := httptest.NewServer(platform)
+	defer srv.Close()
+	services := Connect(Config{BackendURL: srv.URL, Token: "tok", DataPlatformURL: srv.URL, FeaturesURL: srv.URL, FeaturesToken: "tok"}, zerolog.Nop())
+	platform.answers(jobRuns, struct{}{})
+	platform.answers(dataplatform.LookAtNightPath("2026-12-22"), nil) // {"data": null}
+	platform.answers(dataplatform.LookAtMorningPath("2026-12-23"), bare("<html>"))
+	platform.answers("/v1/rerun", cutOff(`{"refreshed":`))
+
+	if _, err := services.DataPlatform.LookAtNight(t.Context(), "2026-12-22", dataplatform.Look{}); err == nil || restate.IsTerminalError(err) {
+		t.Fatalf("no data = %v", err)
+	}
+	if _, err := services.DataPlatform.LookAtMorning(t.Context(), "2026-12-23", dataplatform.Look{}); err == nil || restate.IsTerminalError(err) {
+		t.Fatalf("not json = %v", err)
+	}
+	if _, err := services.Features.Rerun(t.Context()); err == nil || restate.IsTerminalError(err) {
+		t.Fatalf("an answer cut off = %v", err)
+	}
+	want := map[string]string{"post-game": "failure 200", "daily-rankings": "failure 200", "engine-rerun": "failure 0"}
+	waitUntil(t, "the reports", func() bool { return len(reported(t, platform)) == len(want) })
+	if got := reported(t, platform); !maps.Equal(got, want) {
+		t.Fatalf("reported %v, want %v", got, want)
+	}
+}
+
+const jobRuns = "/v1/internal/cron/job-runs"
+
+// reported is each job the data platform heard of, and how its last run went.
+func reported(t *testing.T, platform *fakeBackend) map[string]string {
+	t.Helper()
+	jobs := map[string]string{}
+	for _, body := range platform.askedOf(jobRuns) {
+		var run reporter.RunReport
+		if err := json.Unmarshal([]byte(body), &run); err != nil {
+			t.Fatal(err)
+		}
+		status := 0 // the call was cut off
+		if run.HTTPStatus != nil {
+			status = *run.HTTPStatus
+		}
+		jobs[run.JobName] = fmt.Sprintf("%s %d", run.Result, status)
+	}
+	return jobs
+}
+
+// The engine's answer isn't in the services' envelope, and only a new state is new prices.
+func TestARerunsAnswer(t *testing.T) {
+	engine := newFakeBackend("features")
+	srv := httptest.NewServer(engine)
+	defer srv.Close()
+	f := NewFeatures(srv.URL, "features", nil)
+	for said, prices := range map[string]bool{`{"refreshed":{"outcome":"morning"}}`: true, `{"refreshed":{"outcome":"unchanged"}}`: false,
+		`{"skipped":"engine off","events":0}`: false} {
+		engine.answers("/v1/rerun", bare(said))
+		if ran, err := f.Rerun(context.Background()); err != nil || ran.NewPrices != prices || ran.Said != said {
+			t.Fatalf("%s = %+v, %v", said, ran, err)
+		}
+	}
+	engine.answers("/v1/rerun", http.StatusServiceUnavailable)
+	if _, err := f.Rerun(context.Background()); err == nil {
+		t.Fatal("an engine that can't read its tables is not a run")
 	}
 }
 
@@ -77,7 +231,7 @@ func TestARefusalIsTerminalAndAnOutageIsRetried(t *testing.T) {
 		http.Error(w, `{"message":"nope"}`, status)
 	}))
 	defer srv.Close()
-	b := NewBackend(srv.URL, "wrong")
+	b := NewBackend(srv.URL, "wrong", nil)
 
 	_, err := b.AttemptPickup(context.Background(), "41")
 	if !restate.IsTerminalError(err) || restate.AsTerminalError(err).Code() != 401 {
@@ -95,7 +249,7 @@ func TestAnUnreadableAnswerIsRetried(t *testing.T) {
 		_, _ = w.Write([]byte(`{"status":"success","data":null}`))
 	}))
 	defer srv.Close()
-	if _, err := NewBackend(srv.URL, "t").AttemptPickup(context.Background(), "41"); err == nil || restate.IsTerminalError(err) {
+	if _, err := NewBackend(srv.URL, "t", nil).AttemptPickup(context.Background(), "41"); err == nil || restate.IsTerminalError(err) {
 		t.Fatalf("got %v", err)
 	}
 }

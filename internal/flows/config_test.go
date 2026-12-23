@@ -69,3 +69,29 @@ func TestTheIngressIsTheAdminsHost(t *testing.T) {
 		t.Fatalf("its own setting wins: %q, %v", cfg.IngressURL, err)
 	}
 }
+
+// The game nights need two more addresses, which a deploy may come before.
+func TestConfigGameNights(t *testing.T) {
+	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off"}
+	if cfg, err := LoadConfig(env(base)); err != nil || cfg.GameNights() {
+		t.Fatalf("without them: %+v, %v", cfg, err)
+	}
+	base["DATA_PLATFORM_URL"] = "http://data-platform:8001"
+	if cfg, err := LoadConfig(env(base)); err != nil || cfg.GameNights() {
+		t.Fatalf("with the data platform's alone: %+v, %v", cfg, err)
+	}
+	base["FEATURES_SERVER_ENDPOINT"], base["FEATURES_TOKEN"] = "http://features:8080", "f"
+	cfg, err := LoadConfig(env(base))
+	if err != nil || !cfg.GameNights() || cfg.DataPlatformURL != "http://data-platform:8001" || cfg.FeaturesURL != "http://features:8080" ||
+		cfg.FeaturesToken != "f" {
+		t.Fatalf("with both: %+v, %v", cfg, err)
+	}
+	for _, name := range []string{"DATA_PLATFORM_URL", "FEATURES_SERVER_ENDPOINT"} {
+		was := base[name]
+		base[name] = "features:8080"
+		if _, err := LoadConfig(env(base)); err == nil {
+			t.Fatalf("%s without a scheme accepted", name)
+		}
+		base[name] = was
+	}
+}

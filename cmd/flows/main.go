@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"gofer/internal/flows"
+	"gofer/internal/ingress"
 	"gofer/internal/logger"
 
 	"github.com/restatedev/sdk-go/server"
@@ -32,8 +33,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	services := flows.Connect(cfg, log)
+	if !cfg.GameNights() {
+		log.Warn().Str("event", "game_nights_off").Msg("DATA_PLATFORM_URL and FEATURES_SERVER_ENDPOINT are not both set: " +
+			"the game nights (Night, Morning, Calendar, Engine) are not served, and a clock that sends them here is refused")
+	}
 	endpoint := server.NewRestate()
-	for _, object := range flows.Objects(flows.NewBackend(cfg.BackendURL, cfg.Token)) {
+	for _, object := range services.Objects() {
 		endpoint = endpoint.Bind(object)
 	}
 	if cfg.LogJSON {
@@ -69,7 +75,7 @@ func main() {
 			registered := flows.Register{
 				AdminURL: cfg.AdminURL,
 				SelfURL:  cfg.SelfURL,
-				Want:     flows.Handlers(),
+				Want:     services.Handlers(),
 				Log:      log,
 				First:    2 * time.Second,
 				Every:    5 * time.Second,
@@ -77,7 +83,7 @@ func main() {
 			}.Run(regCtx)
 			switch {
 			case registered:
-				flows.AskToRestore(ctx, cfg.IngressURL, log)
+				flows.AskToRestore(ctx, ingress.New(cfg.IngressURL, cfg.Token), services.TimerLists(), log)
 			case ctx.Err() == nil:
 				close(unregistered)
 			}
@@ -85,7 +91,8 @@ func main() {
 	}
 
 	go func() {
-		log.Info().Str("port", cfg.Port).Str("backend", cfg.BackendURL).Str("self", cfg.SelfURL).Msg("flows starting")
+		log.Info().Str("port", cfg.Port).Str("backend", cfg.BackendURL).
+			Bool("game_nights", cfg.GameNights()).Str("self", cfg.SelfURL).Msg("flows starting")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal().Err(err).Msg("flows server")
 		}

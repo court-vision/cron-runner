@@ -1,12 +1,19 @@
 package jobs
 
 import (
+	"context"
+	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"gofer/internal/config"
+	"gofer/internal/ingress"
 	"gofer/internal/pipeline"
 	"gofer/internal/reporter"
 	"gofer/internal/scheduler"
@@ -20,6 +27,12 @@ import (
 // that never leaves the process (nothing is triggered — only definitions are
 // inspected).
 func testRegistry(t *testing.T) []scheduler.JobDef {
+	t.Helper()
+	return registryWith(t, nil)
+}
+
+// registryWith is testRegistry with the durable flows' address (nil: none).
+func registryWith(t *testing.T, flows *ingress.Client) []scheduler.JobDef {
 	t.Helper()
 	log := zerolog.New(io.Discard)
 	cfg := &config.Config{
@@ -36,6 +49,7 @@ func testRegistry(t *testing.T) []scheduler.JobDef {
 	return RegisterAll(client, Targets{
 		Features: client.WithTarget("http://features.test/", "features-token"),
 		API:      client.WithTarget("http://api.test/", "test-token"),
+		Flows:    flows,
 	}, rep, log)
 }
 
@@ -320,6 +334,103 @@ func TestOnlyTheRerunIsFollowed(t *testing.T) {
 	}
 }
 
+// With the flows' address the game nights are theirs: seven jobs aren't registered,
+// engine-rerun is a poke with no clock, on the writes no flow makes, and every
+// other job is as it was.
+func TestTheGameNightsAreTheFlows(t *testing.T) {
+	theirs := []string{"post-game", "daily-rankings", "analyst", "data-quality", "question-retention", "playoffs", "preseason-market"}
+	here := map[string]scheduler.JobDef{}
+	for _, def := range testRegistry(t) {
+		here[def.Name] = def
+	}
+	defs := registryWith(t, ingress.New("http://restate.test", "test-token"))
+	if len(defs) != len(expected)-len(theirs) {
+		t.Fatalf("%d jobs, want %d", len(defs), len(expected)-len(theirs))
+	}
+	for _, def := range defs {
+		if slices.Contains(theirs, def.Name) {
+			t.Errorf("%s is registered here too", def.Name)
+		}
+		was := here[def.Name]
+		if def.Name == "engine-rerun" {
+			if _, ok := def.Task.(enginePoke); !ok || def.Schedule != "" || !def.Singleton || def.Timeout <= 0 {
+				t.Errorf("engine-rerun = %+v", def)
+			}
+			if want := "verdict.changed,note.changed,schedule.changed,player_team.changed,projections.stored"; strings.Join(def.On, ",") != want {
+				t.Errorf("engine-rerun: On = %v, want %s", def.On, want)
+			}
+			continue
+		}
+		if def.Schedule != was.Schedule || strings.Join(def.On, ",") != strings.Join(was.On, ",") || def.Timeout != was.Timeout ||
+			def.Batch != was.Batch || def.Task.Name() != was.Task.Name() {
+			t.Errorf("%s changed: %+v, was %+v", def.Name, def, was)
+		}
+	}
+
+	// The engine's own address is the flows' to know
+	log := zerolog.New(io.Discard)
+	client := pipeline.NewClient(&config.Config{DataPlatformURL: "http://data.test", RequestTimeout: time.Second}, log)
+	defs = RegisterAll(client, Targets{Flows: ingress.New("http://restate.test", "t")}, reporter.New("http://data.test", "", log), log)
+	if last := defs[len(defs)-1]; last.Name != "engine-rerun" {
+		t.Errorf("engine-rerun isn't registered without the features service's address: the last job is %s", last.Name)
+	}
+}
+
+// A poke names the kinds of write that came. The run it starts is the flows' to
+// report; one Restate didn't take is reported here, and fails the job, so that its
+// events are sent again.
+func TestAnEnginePoke(t *testing.T) {
+	var mu sync.Mutex
+	status := http.StatusAccepted
+	var pokes, reports []string
+	restate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		pokes = append(pokes, r.URL.Path+" "+string(body)+r.Header.Get("idempotency-key"))
+		w.WriteHeader(status)
+	}))
+	defer restate.Close()
+	platform := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var run reporter.RunReport
+		_ = json.NewDecoder(r.Body).Decode(&run)
+		mu.Lock()
+		defer mu.Unlock()
+		reports = append(reports, run.JobName+" "+run.Result)
+	}))
+	defer platform.Close()
+	poke := enginePoke{flows: ingress.New(restate.URL, "test-token"), name: "engine-rerun", log: zerolog.Nop(),
+		rep: reporter.New(platform.URL, "test-token", zerolog.Nop())}
+
+	ctx := task.WithEvents(context.Background(), []task.Event{{ID: 1, Kind: "verdict.changed"}, {ID: 2, Kind: "note.changed"}, {ID: 3, Kind: "verdict.changed"}})
+	if err := poke.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(pokes) != 1 || pokes[0] != `/Engine/nba/poke/send {"why":"note.changed, verdict.changed"}` {
+		t.Fatalf("sent %q", pokes)
+	}
+	mu.Lock()
+	status = http.StatusBadGateway
+	mu.Unlock()
+	if err := poke.Run(ctx); err == nil {
+		t.Fatal("a poke Restate refused is a success")
+	}
+	for range 200 {
+		mu.Lock()
+		got := len(reports)
+		mu.Unlock()
+		if got > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reports) != 1 || reports[0] != "engine-rerun failure" {
+		t.Fatalf("reported %q", reports)
+	}
+}
+
 // apiJobs are the jobs that call the backend API.
 var apiJobs = []string{"dime-checkins", "question-retention", "dime-events", "late-scratch"}
 
@@ -353,7 +464,7 @@ func TestRegisterAllWithoutTargets(t *testing.T) {
 }
 
 // TestOnlyLiveStatsAnswersAreHandedOn: each live-stats answer goes on (to the
-// live wire and the plays reader), and no other job's does.
+// live wire, the plays reader and the night's object), and no other job's does.
 func TestOnlyLiveStatsAnswersAreHandedOn(t *testing.T) {
 	log := zerolog.New(io.Discard)
 	cfg := &config.Config{DataPlatformURL: "http://data.test", PipelineAuth: "test-token", RequestTimeout: time.Second}

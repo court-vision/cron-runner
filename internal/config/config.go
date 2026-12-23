@@ -2,6 +2,8 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"time"
@@ -41,6 +43,13 @@ type Config struct {
 	// go nowhere (the plays are still read, and kept).
 	LiveWireURL   string
 	LiveWireToken string
+
+	// RestateIngressURL is Restate's ingress, through which the clock reaches the
+	// durable flows (internal/flows). Set, the game nights are theirs: the clock tells
+	// the night's object where the night stands and pokes the engine's, and doesn't
+	// register the jobs that did that work (internal/jobs, Targets.Flows). Unset, it runs
+	// those jobs itself. So this one variable is the move to the flows and the way back.
+	RestateIngressURL string
 
 	// HeartbeatURL is an outside uptime monitor's heartbeat (Better Stack,
 	// Healthchecks): pinged after job successes, at most once a minute, so the
@@ -84,6 +93,7 @@ func Load() (*Config, error) {
 		APIURL:              os.Getenv("BACKEND_INTERNAL_URL"),
 		LiveWireURL:         os.Getenv("LIVE_WIRE_URL"),
 		LiveWireToken:       os.Getenv("LIVE_WIRE_TOKEN"),
+		RestateIngressURL:   os.Getenv("RESTATE_INGRESS_URL"),
 		HeartbeatURL:        os.Getenv("HEARTBEAT_URL"),
 		MaxRetries:          getEnvIntOrDefault("MAX_RETRIES", 3),
 		InitialBackoff:      getEnvDurationOrDefault("INITIAL_BACKOFF", 2*time.Second),
@@ -113,6 +123,12 @@ func (c *Config) Validate() error {
 	}
 	if c.PipelineAuth == "" {
 		return errors.New("PIPELINE_API_TOKEN environment variable is required")
+	}
+	// A mistake here would leave the night's work to nobody, so the clock doesn't start on one.
+	if c.RestateIngressURL != "" {
+		if u, err := url.Parse(c.RestateIngressURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("RESTATE_INGRESS_URL is not an http(s) URL: %q", c.RestateIngressURL)
+		}
 	}
 	return nil
 }

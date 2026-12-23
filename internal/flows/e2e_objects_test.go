@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"gofer/internal/ingress"
+
 	"github.com/court-vision/typestry/go/backend"
 	"github.com/rs/zerolog"
 )
@@ -32,6 +34,15 @@ func startCmd(team backend.TeamID) backend.StartLane {
 		GoodUntil: time.Now().UTC().Add(13 * time.Second)}
 }
 
+// dueIn is how far off the time in an object's state is (0: it has none).
+func dueIn(state map[string]string) time.Duration {
+	at, err := time.Parse(`"`+time.RFC3339+`"`, state["due_at"])
+	if err != nil || state["timer"] == "" {
+		return 0
+	}
+	return time.Until(at)
+}
+
 func teamID() (string, backend.TeamID) {
 	key := newID()
 	id, _ := strconv.Atoi(key)
@@ -47,7 +58,7 @@ func laneEndToEnd(t *testing.T, fake *fakeBackend) {
 		number, _ := strconv.Atoi(pickup)
 		pickupDue := time.Now().Add(3 * time.Second)
 		// The decision's step stored the pickup: the Pickup object hears of it from the lane's flow.
-		fake.rows[pickup] = &fakeRow{ID: pickup, TeamID: int(team), AddPlayerID: wemby, Status: "pending", NotBeforeAt: pickupDue}
+		fake.store(pickup, int(team), pickupDue)
 		timed := []backend.PickupTimer{{PickupID: backend.PickupID(number), DueAt: pickupDue}}
 		fake.answers(backend.StartLanePath(key), laneAnswer(backend.LaneOutcomeStored, soon(time.Second), nil))
 		fake.answers(backend.DecideLanesPath(key), laneAnswer(backend.LaneOutcomeLooked, soon(time.Hour), timed))
@@ -71,7 +82,7 @@ func laneEndToEnd(t *testing.T, fake *fakeBackend) {
 		key, team := teamID()
 		pickup := newID()
 		number, _ := strconv.Atoi(pickup)
-		fake.rows[pickup] = &fakeRow{ID: pickup, TeamID: int(team), AddPlayerID: wemby, Status: "pending", NotBeforeAt: time.Now().Add(time.Hour)}
+		fake.store(pickup, int(team), time.Now().Add(time.Hour))
 		fake.answers(backend.StartLanePath(key), laneAnswer(backend.LaneOutcomeStored, soon(time.Hour),
 			[]backend.PickupTimer{{PickupID: backend.PickupID(number), DueAt: *soon(time.Hour)}}))
 		fake.answers(backend.ChangeLanePath(key), laneAnswer(backend.LaneOutcomeChanged, nil, nil, backend.PickupID(number)))
@@ -92,7 +103,7 @@ func laneEndToEnd(t *testing.T, fake *fakeBackend) {
 		fake.answers(backend.DecideLanesPath(key), http.StatusBadGateway, laneAnswer(backend.LaneOutcomeLooked, nil, nil))
 		raw, _ := json.Marshal(startCmd(team))
 		status, out := sendTo(t, backend.LaneObject, key, backend.LaneStartCommand, raw, "",
-			SignCommand(testToken, backend.LaneObject, key, backend.LaneStartCommand, raw))
+			ingress.SignCommand(testToken, backend.LaneObject, key, backend.LaneStartCommand, raw))
 		if status == http.StatusOK {
 			t.Fatalf("start = %d %s", status, out)
 		}
@@ -108,7 +119,7 @@ func laneEndToEnd(t *testing.T, fake *fakeBackend) {
 		key, team := teamID()
 		raw, _ := json.Marshal(startCmd(team))
 		status, _ := sendTo(t, backend.LaneObject, key, backend.LaneStartCommand, raw, "",
-			SignCommand(testToken, backend.AskObject, key, backend.LaneStartCommand, raw))
+			ingress.SignCommand(testToken, backend.AskObject, key, backend.LaneStartCommand, raw))
 		if status == http.StatusOK {
 			t.Fatal("accepted")
 		}
@@ -137,7 +148,7 @@ func askEndToEnd(t *testing.T, fake *fakeBackend) {
 	// The check-in ends: the backend says look, one way
 	raw, _ := json.Marshal(backend.Look{Why: "check-in 3 ended"})
 	status, out := sendTo(t, backend.AskObject, key, backend.AskLookCommand+"/send", raw, "look-3",
-		SignCommand(testToken, backend.AskObject, key, backend.AskLookCommand, raw))
+		ingress.SignCommand(testToken, backend.AskObject, key, backend.AskLookCommand, raw))
 	if status >= 300 {
 		t.Fatalf("look = %d %s", status, out)
 	}
@@ -154,11 +165,10 @@ func askEndToEnd(t *testing.T, fake *fakeBackend) {
 func timersEndToEnd(t *testing.T, fake *fakeBackend) {
 	key, _ := teamID()
 	due, held, sooner := newID(), newID(), newID()
-	for _, id := range []string{due, held, sooner} {
-		number, _ := strconv.Atoi(id)
-		fake.rows[id] = &fakeRow{ID: id, TeamID: number, AddPlayerID: wemby, Status: "pending", NotBeforeAt: time.Now().Add(-time.Second)}
-	}
-	fake.rows[held].NotBeforeAt, fake.rows[sooner].NotBeforeAt = time.Now().Add(2*time.Hour), time.Now().Add(2*time.Hour)
+	const team = 60
+	fake.store(due, team, time.Now().Add(-time.Second))
+	fake.store(held, team, time.Now().Add(2*time.Hour))
+	fake.store(sooner, team, time.Now().Add(2*time.Hour))
 	call(t, held, "schedule", scheduleCmd(1, 2*time.Hour), "")
 	call(t, sooner, "schedule", scheduleCmd(1, 2*time.Hour), "")
 	waitUntil(t, "two timers held", func() bool { return hasTimer(t, held) && hasTimer(t, sooner) })
@@ -173,10 +183,13 @@ func timersEndToEnd(t *testing.T, fake *fakeBackend) {
 		timer(backend.TimedObjectPickup, held, 3*time.Hour), // held already, and sooner
 		timer(backend.TimedObjectPickup, sooner, time.Hour), // held, but the row says sooner now
 		timer(backend.TimedObjectLane, key, time.Second),    // a lane nothing holds
+		timer(backend.TimedObjectCalendar, retentionJob, 0), // the backend's own job of the calendar
 	}}
+	fake.answers(backend.RedactOldQuestionsPath(), http.StatusInternalServerError,
+		backend.RetentionAnswer{Redacted: 3, DueAt: *soon(24 * time.Hour)})
 	// The first time the backend is still the old build (404)
 	fake.answers(backend.ReadTimersPath(), http.StatusNotFound, list, backend.Timers{Timers: []backend.Timer{}})
-	if !AskToRestore(t.Context(), ingress, zerolog.Nop()) {
+	if !AskToRestore(t.Context(), ingress.New(ingressAt, testToken), []string{rowsKey}, zerolog.Nop()) {
 		t.Fatal("restore was refused")
 	}
 	waitUntil(t, "the overdue pickup made", func() bool { return fake.status(due) == "executed" })
@@ -189,9 +202,14 @@ func timersEndToEnd(t *testing.T, fake *fakeBackend) {
 		t.Fatalf("a timer that was right was set again: %s, was %s", got, before)
 	}
 	waitUntil(t, "the list read twice, and let go", func() bool {
-		return len(fake.askedOf(backend.ReadTimersPath())) == 3 && len(stateOf(t, TimersObject, timersKey)) == 0
+		return len(fake.askedOf(backend.ReadTimersPath())) == 3 && len(stateOf(t, TimersObject, rowsKey)) == 0
 	})
 	for _, id := range []string{held, sooner} {
-		call(t, id, "cancel", backend.CancelPickup{TeamID: backend.TeamID(fake.rows[id].TeamID)}, "")
+		call(t, id, "cancel", backend.CancelPickup{TeamID: team}, "")
 	}
+	// The sweep that failed was tried again, and the next is tomorrow's
+	sweep := func() map[string]string { return stateOf(t, CalendarObject, retentionJob) }
+	waitUntil(t, "the sweep made and timed again", func() bool {
+		return len(fake.askedOf(backend.RedactOldQuestionsPath())) == 2 && dueIn(sweep()) > 23*time.Hour
+	})
 }
