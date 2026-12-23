@@ -23,7 +23,6 @@ import (
 // Beats that come while a look is running are one look after it.
 type Source struct {
 	DataPlatform *DataPlatform
-	Serving      Serving
 	Retry        Retry // after a look the data platform didn't answer (zero: 2 minutes doubling to 15)
 }
 
@@ -52,7 +51,7 @@ func (s Source) timer() timer {
 
 // Definition is what the flows service serves.
 func (s Source) Definition() restate.ServiceDefinition {
-	look := looker{timer: s.timer(), call: s.DataPlatform.LookAtSource, serving: s.Serving, marks: true}
+	look := looker{timer: s.timer(), call: s.DataPlatform.LookAtSource, marks: true}
 	return restate.NewObject(dataplatform.SourceObject,
 		restate.WithDocumentation("An outside source, keyed by its name: reads it on the clock's beat, and passes on what "+
 			"has changed since the mark."),

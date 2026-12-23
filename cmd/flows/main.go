@@ -34,10 +34,6 @@ func main() {
 	defer stop()
 
 	services := flows.Connect(cfg, log)
-	if !cfg.GameNights() {
-		log.Warn().Str("event", "game_nights_off").Msg("DATA_PLATFORM_URL and FEATURES_SERVER_ENDPOINT are not both set: " +
-			"the game nights (Night, Morning, Calendar, Engine) are not served, and a clock that sends them here is refused")
-	}
 	endpoint := server.NewRestate()
 	for _, object := range services.Objects() {
 		endpoint = endpoint.Bind(object)
@@ -75,7 +71,7 @@ func main() {
 			registered := flows.Register{
 				AdminURL: cfg.AdminURL,
 				SelfURL:  cfg.SelfURL,
-				Want:     services.Handlers(),
+				Want:     flows.Handlers,
 				Log:      log,
 				First:    2 * time.Second,
 				Every:    5 * time.Second,
@@ -83,7 +79,7 @@ func main() {
 			}.Run(regCtx)
 			switch {
 			case registered:
-				flows.AskToRestore(ctx, ingress.New(cfg.IngressURL, cfg.Token), services.TimerLists(), log)
+				flows.AskToRestore(ctx, ingress.New(cfg.IngressURL, cfg.Token), flows.TimerLists, log)
 			case ctx.Err() == nil:
 				close(unregistered)
 			}
@@ -92,7 +88,7 @@ func main() {
 
 	go func() {
 		log.Info().Str("port", cfg.Port).Str("backend", cfg.BackendURL).
-			Bool("game_nights", cfg.GameNights()).Bool("sources", cfg.Sources).Str("self", cfg.SelfURL).Msg("flows starting")
+			Str("data_platform", cfg.DataPlatformURL).Str("features", cfg.FeaturesURL).Str("self", cfg.SelfURL).Msg("flows starting")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal().Err(err).Msg("flows server")
 		}

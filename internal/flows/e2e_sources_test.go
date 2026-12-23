@@ -21,6 +21,8 @@ import (
 	"github.com/court-vision/typestry/go/dataplatform"
 )
 
+const preGameJob = "pre-game" // a job of the calendar
+
 func text(s string) *string { return &s }
 
 // held is what an answer waits for (after), and what lets it go: the test, or its end, so
@@ -357,49 +359,5 @@ func dayTurnEndToEnd(t *testing.T, platform, fake *fakeBackend) {
 	time.Sleep(time.Second)
 	if rows() != 2 || nights() != 2 { // and not for the look that failed
 		t.Fatalf("read %d and %d times", rows(), nights())
-	}
-}
-
-// leavePreGameTimed has pre-game hold a timer that comes due once the sources have gone back.
-func leavePreGameTimed(t *testing.T, platform *fakeBackend) {
-	preGame := dataplatform.LookAtCalendarPath(preGameJob)
-	platform.answers(preGame, dataplatform.LookAnswer{Did: "nothing due", DueAt: soon(4 * time.Second), Mark: text("{}")})
-	callOn[backend.Told](t, backend.CalendarObject, preGameJob, backend.CalendarLookCommand, backend.Look{Why: "a test"}, "")
-	waitUntil(t, "pre-game timed", func() bool {
-		s := stateOf(t, backend.CalendarObject, preGameJob)
-		return s["mark"] == `"{}"` && s["timer"] != "" && dueIn(s) < 10*time.Second
-	})
-	platform.answers(preGame, dataplatform.LookAnswer{Did: "nothing"})
-}
-
-// withoutSources runs against a build with the game nights alone, as before the move and
-// after a way back: times for what it doesn't serve come from everywhere, and go nowhere,
-// as the one pre-game still holds does (leavePreGameTimed).
-func withoutSources(t *testing.T, platform, fake *fakeBackend) {
-	key, _ := teamID()
-	pickup, user := newID(), newID()
-	preGame := dataplatform.LookAtCalendarPath(preGameJob)
-	now := time.Now().UTC()
-	fake.answers(backend.SaveSettingsPath(user), backend.SettingsAnswer{Outcome: backend.SettingsOutcomeSaved, Timed: []backend.Timer{
-		{Object: backend.TimedObjectTeam, Key: key, DueAt: now}, {Object: backend.TimedObjectCalendar, Key: preGameJob, DueAt: now}}})
-	if got := callOn[backend.SettingsAnswer](t, backend.AccountObject, user, backend.AccountSaveCommand, backend.SaveSettings{
-		Kind: backend.SettingsKindDime, Values: json.RawMessage(`{}`), GoodUntil: *soon(13 * time.Second)}, ""); got.Outcome != backend.SettingsOutcomeSaved {
-		t.Fatalf("save = %+v", got)
-	}
-	if told := callOn[backend.Told](t, backend.CalendarObject, preGameJob, backend.CalendarLookCommand, backend.Look{Why: "a team was added"}, ""); told.DueAt != nil {
-		t.Fatalf("told = %+v, of a job the clock runs", told)
-	}
-	// What is served is still timed, whatever else is on the list
-	fake.store(pickup, 71, now)
-	fake.answers(backend.ReadTimersPath(), backend.Timers{Timers: []backend.Timer{{Object: backend.TimedObjectTeam, Key: key, DueAt: now},
-		{Object: backend.TimedObjectPickup, Key: pickup, DueAt: now}}})
-	if err := ingress.New(ingressAt, testToken).Send(t.Context(), ingress.Message{Object: TimersObject, Key: rowsKey, Handler: restoreHandler}); err != nil {
-		t.Fatal(err)
-	}
-	waitUntil(t, "the pickup made", func() bool { return fake.status(pickup) == "executed" })
-	waitUntil(t, "pre-game's timer let go", func() bool { return len(stateOf(t, backend.CalendarObject, preGameJob)) == 0 })
-	time.Sleep(time.Second)
-	if len(platform.askedOf(preGame)) != 0 || len(stateOf(t, backend.TeamObject, key)) != 0 {
-		t.Fatalf("pre-game was looked at %d times, the team holds %v", len(platform.askedOf(preGame)), stateOf(t, backend.TeamObject, key))
 	}
 }

@@ -84,20 +84,19 @@ func TestEndToEnd(t *testing.T) {
 
 	reports := reporter.New(platformStub.URL, testToken, zerolog.Nop())
 	steps, retry := NewBackend(stub.URL, testToken, reports), Retry{First: time.Second, Max: 2 * time.Second}
-	serving := Serving{GameNights: true, Sources: true}
 	looks, features := NewDataPlatform(platformStub.URL, testToken, reports), NewFeatures(engineStub.URL, "features-token", reports)
 	handler, err := server.NewRestate().
 		Bind(Pickup{Backend: steps, Retry: retry}.Definition()).
 		Bind(Lane{Backend: steps, Retry: retry}.Definition()).
 		Bind(Ask{Backend: steps, Retry: retry}.Definition()).
-		Bind(Account{Backend: steps, Serving: serving}.Definition()).
-		Bind(Timers{Backend: steps, DataPlatform: looks, Serving: serving, Retry: retry, Again: 2 * time.Second}.Definition()).
-		Bind(Night{DataPlatform: looks, Serving: serving, Retry: retry}.Definition()).
-		Bind(Morning{DataPlatform: looks, Serving: serving, Retry: retry}.Definition()).
-		Bind(Calendar{DataPlatform: looks, Backend: steps, Serving: serving, Retry: retry}.Definition()).
+		Bind(Account{Backend: steps}.Definition()).
+		Bind(Timers{Backend: steps, DataPlatform: looks, Retry: retry, Again: 2 * time.Second}.Definition()).
+		Bind(Night{DataPlatform: looks, Retry: retry}.Definition()).
+		Bind(Morning{DataPlatform: looks, Retry: retry}.Definition()).
+		Bind(Calendar{DataPlatform: looks, Backend: steps, Retry: retry}.Definition()).
 		Bind(Engine{Features: features, DataPlatform: looks, Retry: retry}.Definition()).
-		Bind(Source{DataPlatform: looks, Serving: serving, Retry: retry}.Definition()).
-		Bind(NewsReader{DataPlatform: looks, Serving: serving, Retry: retry}.Definition()).
+		Bind(Source{DataPlatform: looks, Retry: retry}.Definition()).
+		Bind(NewsReader{DataPlatform: looks, Retry: retry}.Definition()).
 		Bind(LateScratch{Backend: steps, Retry: retry}.Definition()).
 		Bind(Team{Backend: steps, Retry: retry}.Definition()).
 		WithIdentityV1(identity).Handler()
@@ -107,15 +106,10 @@ func TestEndToEnd(t *testing.T) {
 	srv := HTTPServer(flowsAddr, handler) // as cmd/flows serves it
 	go func() { _ = srv.ListenAndServe() }()
 	defer func() { srv.Close() }()
-	services := Services{Backend: steps, DataPlatform: looks, Features: features, Sources: true}
-	register := func() {
-		t.Helper()
-		if !(Register{AdminURL: admin, SelfURL: "http://" + flowsAddr, Log: zerolog.Nop(), Want: services.Handlers(),
-			First: 500 * time.Millisecond, Every: 500 * time.Millisecond, Attempts: 60}).Run(ctx) {
-			t.Fatal("flows never registered with Restate")
-		}
+	if !(Register{AdminURL: admin, SelfURL: "http://" + flowsAddr, Log: zerolog.Nop(), Want: Handlers,
+		First: 500 * time.Millisecond, Every: 500 * time.Millisecond, Attempts: 60}).Run(ctx) {
+		t.Fatal("flows never registered with Restate")
 	}
-	register()
 	// Together, since most of each is waiting for a timer; the outage below needs the service to itself.
 	t.Run("the objects", func(t *testing.T) {
 		for name, test := range map[string]func(*testing.T){
@@ -146,24 +140,6 @@ func TestEndToEnd(t *testing.T) {
 		go func() { _ = srv.ListenAndServe() }()
 		waitUntil(t, "the pickup made", func() bool { return fake.status(id) == "executed" })
 		waitUntil(t, "the object cleared", func() bool { return len(objectState(t, id)) == 0 })
-	})
-
-	t.Run("without SOURCES_IN_FLOWS what isn't served is left out", func(t *testing.T) {
-		services.Sources = false
-		without := server.NewRestate()
-		for _, object := range services.Objects() {
-			without = without.Bind(object)
-		}
-		handler, err := without.WithIdentityV1(identity).Handler()
-		if err != nil {
-			t.Fatal(err)
-		}
-		leavePreGameTimed(t, platform)
-		srv.Close()
-		srv = HTTPServer(flowsAddr, handler)
-		go func() { _ = srv.ListenAndServe() }()
-		register()
-		withoutSources(t, platform, fake)
 	})
 }
 

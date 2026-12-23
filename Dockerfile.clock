@@ -1,4 +1,4 @@
-# The clock (cmd/clock): the clocks for outside sources and the events listener.
+# The clock (cmd/clock): the clocks for outside sources.
 # Its own Railway service, built from this repo with
 # RAILWAY_DOCKERFILE_PATH=Dockerfile.clock.
 FROM golang:1.25-alpine AS builder

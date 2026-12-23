@@ -32,8 +32,7 @@ import (
 // the first one is read.
 type Timers struct {
 	Backend      *Backend
-	DataPlatform *DataPlatform // nil: this service has no game nights
-	Serving      Serving
+	DataPlatform *DataPlatform
 	Retry        Retry         // after a list that wasn't answered (zero: 10 s doubling to 5 minutes)
 	Again        time.Duration // how long after the first list the second is read (zero: 5 minutes)
 }
@@ -46,6 +45,9 @@ const (
 	restoreHandler = "restore"
 	passesKey      = "passes" // how many lists are left to read
 )
+
+// TimerLists are the keys whose lists this service sets its timers from.
+var TimerLists = []string{rowsKey, gameNightsKey}
 
 // TimersHandlers is every handler the object serves.
 var TimersHandlers = []string{restoreHandler, fireHandler}
@@ -106,23 +108,19 @@ func (t Timers) rows(ctx restate.ObjectContext) (int, error) {
 		return 0, err
 	}
 	for _, due := range list.Timers {
-		t.Serving.time(ctx, string(due.Object), due.Key, due.DueAt)
+		giveTime(ctx, string(due.Object), due.Key, due.DueAt)
 	}
 	return len(list.Timers), nil
 }
 
 // gameNights is rows for the data platform's list.
 func (t Timers) gameNights(ctx restate.ObjectContext) (int, error) {
-	if t.DataPlatform == nil {
-		ctx.Log().Error("asked for the game nights' timers, which this service doesn't hold: it has no address for the data platform")
-		return 0, nil
-	}
 	list, err := once(ctx, "timers", t.DataPlatform.ReadTimers)
 	if err != nil {
 		return 0, err
 	}
 	for _, due := range list.Timers {
-		t.Serving.time(ctx, string(due.Object), due.Key, due.DueAt)
+		giveTime(ctx, string(due.Object), due.Key, due.DueAt)
 	}
 	return len(list.Timers), nil
 }
@@ -140,8 +138,7 @@ func (t Timers) in(ctx restate.ObjectContext, wait time.Duration) error {
 
 // AskToRestore calls restore on the key of each list through Restate's ingress: the
 // last step of starting, once Restate lists this build. A list nobody could be asked
-// for is asked for until ctx ends: what the clock used to run by itself has no other
-// first time. What a flow already holds isn't touched by that.
+// for is asked for until ctx ends: a job of the calendar, say, has no other first time. What a flow already holds isn't touched by that.
 func AskToRestore(ctx context.Context, to *ingress.Client, lists []string, log zerolog.Logger) bool {
 	all := true
 	for _, list := range lists {

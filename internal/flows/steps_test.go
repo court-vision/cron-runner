@@ -56,75 +56,29 @@ func TestAStepSendsTheTokenAndReadsTheAnswer(t *testing.T) {
 
 // Each object serves every command our services send it, and what the flows send
 // each other: no more and no fewer, since registration waits for exactly these.
-// Without the data platform's and the engine's addresses the game nights' four aren't
-// there, nor is their list of timers asked for, and the sources' four come with
-// SOURCES_IN_FLOWS on top of those.
 func TestTheObjectsServeTheirCommands(t *testing.T) {
-	cfg := Config{BackendURL: "http://backend", Token: "tok"}
-	team := []string{"Account", "Ask", "Lane", "Pickup", "Timers"}
-	for _, c := range []struct {
-		platform, features string
-		sources            bool
-		want               []string
-		lists              []string
-	}{
-		{"", "", false, team, []string{"rows"}},
-		{"http://data", "", true, team, []string{"rows"}},
-		{"", "http://features", true, team, []string{"rows"}},
-		{"http://data", "http://features", false, []string{"Account", "Ask", "Calendar", "Engine", "Lane", "Morning", "Night", "Pickup", "Timers"},
-			[]string{"rows", "game-nights"}},
-		{"http://data", "http://features", true, []string{"Account", "Ask", "Calendar", "Engine", "Lane", "LateScratch", "Morning", "NewsReader",
-			"Night", "Pickup", "Source", "Team", "Timers"}, []string{"rows", "game-nights"}},
-	} {
-		cfg.DataPlatformURL, cfg.FeaturesURL, cfg.Sources = c.platform, c.features, c.sources
-		services := Connect(cfg, zerolog.Nop())
-		if got := slices.Sorted(maps.Keys(services.Handlers())); !slices.Equal(got, c.want) {
-			t.Fatalf("%+v: registers %v, want %v", c, got, c.want)
-		}
-		var served []string
-		for _, def := range services.Objects() {
-			served = append(served, def.Name())
-			handlers := slices.Sorted(maps.Keys(def.Handlers()))
-			if want := services.Handlers()[def.Name()]; !slices.Equal(handlers, slices.Sorted(slices.Values(want))) {
-				t.Fatalf("%s serves %v, want %v", def.Name(), handlers, want)
-			}
-		}
-		if slices.Sort(served); !slices.Equal(served, c.want) {
-			t.Fatalf("%+v: serves %v, want %v", c, served, c.want)
-		}
-		if got := services.TimerLists(); !slices.Equal(got, c.lists) {
-			t.Fatalf("%+v: restores %v, want %v", c, got, c.lists)
-		}
+	served := map[string][]string{}
+	for _, def := range (Services{}).Objects() {
+		served[def.Name()] = slices.Sorted(maps.Keys(def.Handlers()))
+	}
+	want := map[string][]string{}
+	for object, handlers := range Handlers {
+		want[object] = slices.Sorted(slices.Values(handlers))
+	}
+	if len(want) != 13 || !maps.EqualFunc(served, want, slices.Equal) {
+		t.Fatalf("serves %v\nwant %v", served, want)
 	}
 }
 
-// A time for an object goes where that object is served, and one that isn't there because of a
-// setting is told apart from one this build has never heard of.
-func TestATimeGoesToWhatIsServed(t *testing.T) {
-	off, nights, all := Serving{}, Serving{GameNights: true}, Serving{GameNights: true, Sources: true}
-	for _, c := range []struct {
-		object, key string
-		by          []Serving // who takes it
-		unknown     bool
-	}{
-		{"Pickup", "41", []Serving{off, nights, all}, false},
-		{"Lane", "21", []Serving{off, nights, all}, false},
-		{"Ask", "21", []Serving{off, nights, all}, false},
-		{"Night", "2026-12-25", []Serving{nights, all}, false},
-		{"Morning", "2026-12-25", []Serving{nights, all}, false},
-		{"Calendar", "day-turn", []Serving{nights, all}, false},
-		{"Calendar", "question-retention", []Serving{nights, all}, false},
-		{"Calendar", "pre-game", []Serving{all}, false},
-		{"Source", "availability", []Serving{all}, false},
-		{"NewsReader", "nba", []Serving{all}, false},
-		{"Team", "21", []Serving{all}, false},
-		{"Season", "2027", nil, true},
-	} {
-		for _, serving := range []Serving{off, nights, all} {
-			served, known := serving.takes(c.object, c.key)
-			if served != slices.Contains(c.by, serving) || known == c.unknown {
-				t.Errorf("%s %s with %+v: served %v, known %v", c.object, c.key, serving, served, known)
-			}
+// Every object the contracts let our services name in a timer takes one, and nothing
+// else does.
+func TestWhatTakesATime(t *testing.T) {
+	takes := []string{string(backend.TimedObjectPickup), string(backend.TimedObjectLane), string(backend.TimedObjectAsk),
+		string(backend.TimedObjectCalendar), string(backend.TimedObjectTeam), string(dataplatform.TimedObjectNight),
+		string(dataplatform.TimedObjectMorning), string(dataplatform.TimedObjectSource), string(dataplatform.TimedObjectNewsReader)}
+	for _, object := range append(slices.Collect(maps.Keys(Handlers)), "Season") {
+		if got := takesTime(object); got != slices.Contains(takes, object) {
+			t.Errorf("%s takes a time: %v", object, got)
 		}
 	}
 }
@@ -257,7 +211,7 @@ func TestASourceThatWasReadPingsTheHeartbeat(t *testing.T) {
 	platform := newFakeBackend("tok")
 	srv := httptest.NewServer(platform)
 	defer srv.Close()
-	cfg := Config{BackendURL: srv.URL, Token: "tok", DataPlatformURL: srv.URL, FeaturesURL: srv.URL, FeaturesToken: "tok", Sources: true,
+	cfg := Config{BackendURL: srv.URL, Token: "tok", DataPlatformURL: srv.URL, FeaturesURL: srv.URL, FeaturesToken: "tok",
 		HeartbeatURL: "https://uptime.test/ping/secret"}
 	platform.answers(jobRuns, struct{}{})
 	platform.answers(dataplatform.LookAtNightPath("2026-12-22"), dataplatform.LookAnswer{Did: "stored the game logs"})

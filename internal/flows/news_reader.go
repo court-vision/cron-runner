@@ -14,7 +14,6 @@ import (
 // a claim has the availability source look, which passes the changed verdict on.
 type NewsReader struct {
 	DataPlatform *DataPlatform
-	Serving      Serving
 	Retry        Retry // after a look the data platform didn't answer
 }
 
@@ -26,7 +25,7 @@ var NewsReaderHandlers = slices.Clone(lookHandlers)
 
 // Definition is what the flows service serves.
 func (n NewsReader) Definition() restate.ServiceDefinition {
-	look := looker{timer: timer{object: NewsReaderObject, retry: n.Retry}, serving: n.Serving, marks: true,
+	look := looker{timer: timer{object: NewsReaderObject, retry: n.Retry}, marks: true,
 		call: func(ctx context.Context, _ string, look dataplatform.Look) (dataplatform.LookAnswer, error) {
 			return n.DataPlatform.LookAtUnreadNews(ctx, look)
 		}}

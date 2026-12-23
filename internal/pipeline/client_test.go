@@ -144,8 +144,6 @@ func TestTriggerEndpointCorrelationHeader(t *testing.T) {
 	}
 }
 
-// TestQuiet: only a live-stats answer whose data says quiet is; a run that
-// read box scores, another envelope, or a body that isn't JSON is not.
 func TestNewPrices(t *testing.T) {
 	cases := map[string]bool{
 		`{"refreshed":{"outcome":"rerun","players":3,"teams":[],"as_of":"2026-12-22"},"state":{"version":9}}`: true,
@@ -162,22 +160,8 @@ func TestNewPrices(t *testing.T) {
 	}
 }
 
-func TestRestUntil(t *testing.T) {
-	at := time.Date(2026, time.December, 22, 8, 0, 0, 0, time.UTC)
-	cases := map[string]time.Time{
-		`{"status":"success","data":{"kept":0,"rest_until":"2026-12-22T08:00:00Z"}}`: at,
-		`{"status":"success","data":{"kept":4,"rest_until":null}}`:                   {},
-		`{"status":"success","data":{"kept":4,"rest_until":"tomorrow"}}`:             {},
-		`{}`:       {},
-		`not json`: {},
-	}
-	for body, want := range cases {
-		if got := RestUntil(body); !got.Equal(want) {
-			t.Errorf("RestUntil(%q) = %v, want %v", body, got, want)
-		}
-	}
-}
-
+// TestQuiet: only a live-stats answer whose data says quiet is; a run that
+// read box scores, another envelope, or a body that isn't JSON is not.
 func TestQuiet(t *testing.T) {
 	cases := map[string]bool{
 		`{"status":"success","message":"Games haven't started yet.","data":{"status":"skipped","quiet":true}}`: true,

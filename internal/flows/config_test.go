@@ -1,53 +1,62 @@
 package flows
 
-import "testing"
+import (
+	"maps"
+	"testing"
+)
 
-func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+// env is the environment a service has: what each needs, with the changes given ("":
+// unset).
+func env(changes map[string]string) func(string) string {
+	set := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t", "DATA_PLATFORM_URL": "http://data-platform:8001",
+		"FEATURES_SERVER_ENDPOINT": "http://features:8080", "FEATURES_TOKEN": "f", "RESTATE_IDENTITY_KEYS": "off"}
+	maps.Copy(set, changes)
+	return func(k string) string { return set[k] }
+}
 
 func TestConfigDefaultsAndRailwaysAddress(t *testing.T) {
-	cfg, err := LoadConfig(env(map[string]string{
-		"BACKEND_INTERNAL_URL": "http://backend.railway.internal:8080", "PIPELINE_API_TOKEN": "t",
-		"RAILWAY_PRIVATE_DOMAIN": "flows.railway.internal", "RESTATE_IDENTITY_KEYS": "publickeyv1_a",
-	}))
+	cfg, err := LoadConfig(env(map[string]string{"RAILWAY_PRIVATE_DOMAIN": "flows.railway.internal",
+		"SOURCES_IN_FLOWS": "yes please"})) // an older build's, ignored
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != "9080" || cfg.SelfURL != "http://flows.railway.internal:9080" || cfg.AdminURL != "" || !cfg.LogJSON {
+	if cfg.Port != "9080" || cfg.SelfURL != "http://flows.railway.internal:9080" || cfg.AdminURL != "" || !cfg.LogJSON ||
+		cfg.BackendURL != "http://b:1" || cfg.DataPlatformURL != "http://data-platform:8001" || cfg.FeaturesURL != "http://features:8080" ||
+		cfg.Token != "t" || cfg.FeaturesToken != "f" {
 		t.Fatalf("%+v", cfg)
 	}
-	cfg, _ = LoadConfig(env(map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t",
-		"RESTATE_IDENTITY_KEYS": "publickeyv1_a", "PORT": "7000", "RAILWAY_PRIVATE_DOMAIN": "flows.railway.internal", "FLOWS_SELF_URL": "http://127.0.0.1:7000"}))
+	cfg, _ = LoadConfig(env(map[string]string{"PORT": "7000", "RAILWAY_PRIVATE_DOMAIN": "flows.railway.internal", "FLOWS_SELF_URL": "http://127.0.0.1:7000"}))
 	if cfg.SelfURL != "http://127.0.0.1:7000" {
 		t.Fatalf("FLOWS_SELF_URL should win: %+v", cfg)
 	}
 }
 
-func TestConfigNeedsTheBackendAndReadableURLs(t *testing.T) {
-	if _, err := LoadConfig(env(map[string]string{"PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off"})); err == nil {
-		t.Fatal("no backend accepted")
+// Without any one of the services its steps call, this one would leave work to nobody.
+func TestConfigNeedsEveryServiceItCalls(t *testing.T) {
+	for _, name := range []string{"BACKEND_INTERNAL_URL", "PIPELINE_API_TOKEN", "DATA_PLATFORM_URL", "FEATURES_SERVER_ENDPOINT", "FEATURES_TOKEN"} {
+		if _, err := LoadConfig(env(map[string]string{name: ""})); err == nil {
+			t.Errorf("accepted without %s", name)
+		}
 	}
-	if _, err := LoadConfig(env(map[string]string{"BACKEND_INTERNAL_URL": "backend:8080", "PIPELINE_API_TOKEN": "t",
-		"RESTATE_IDENTITY_KEYS": "off"})); err == nil {
-		t.Fatal("a URL without a scheme accepted")
+	for _, name := range []string{"BACKEND_INTERNAL_URL", "DATA_PLATFORM_URL", "FEATURES_SERVER_ENDPOINT", "RESTATE_ADMIN_URL"} {
+		if _, err := LoadConfig(env(map[string]string{name: "host:8080"})); err == nil {
+			t.Errorf("%s without a scheme accepted", name)
+		}
 	}
 }
 
 func TestConfigIdentityKeys(t *testing.T) {
-	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t"}
 	for _, unset := range []string{"", " , "} {
-		base["RESTATE_IDENTITY_KEYS"] = unset
-		if _, err := LoadConfig(env(base)); err == nil {
+		if _, err := LoadConfig(env(map[string]string{"RESTATE_IDENTITY_KEYS": unset})); err == nil {
 			t.Fatalf("no keys (%q) accepted: flows would serve any caller", unset)
 		}
 	}
-	base["RESTATE_IDENTITY_KEYS"] = " publickeyv1_a, ,publickeyv1_b "
-	cfg, err := LoadConfig(env(base))
+	cfg, err := LoadConfig(env(map[string]string{"RESTATE_IDENTITY_KEYS": " publickeyv1_a, ,publickeyv1_b "}))
 	if err != nil || cfg.Unsigned || len(cfg.IdentityKeys) != 2 || cfg.IdentityKeys[0] != "publickeyv1_a" ||
 		cfg.IdentityKeys[1] != "publickeyv1_b" {
 		t.Fatalf("keys = %q, unsigned %v, %v", cfg.IdentityKeys, cfg.Unsigned, err)
 	}
-	base["RESTATE_IDENTITY_KEYS"] = "off"
-	cfg, err = LoadConfig(env(base))
+	cfg, err = LoadConfig(env(nil))
 	if err != nil || !cfg.Unsigned || cfg.IdentityKeys != nil {
 		t.Fatalf("off = %q, unsigned %v, %v", cfg.IdentityKeys, cfg.Unsigned, err)
 	}
@@ -56,66 +65,14 @@ func TestConfigIdentityKeys(t *testing.T) {
 // One Restate node serves its admin API and its ingress, so the ingress needs no
 // setting of its own.
 func TestTheIngressIsTheAdminsHost(t *testing.T) {
-	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off"}
-	if cfg, err := LoadConfig(env(base)); err != nil || cfg.IngressURL != "" {
-		t.Fatalf("with no admin: %q, %v", cfg.IngressURL, err)
-	}
-	base["RESTATE_ADMIN_URL"] = "http://restate.railway.internal:9070"
-	if cfg, err := LoadConfig(env(base)); err != nil || cfg.IngressURL != "http://restate.railway.internal:8080" {
-		t.Fatalf("from the admin's: %q, %v", cfg.IngressURL, err)
-	}
-	base["RESTATE_INGRESS_URL"] = "http://127.0.0.1:18080"
-	if cfg, err := LoadConfig(env(base)); err != nil || cfg.IngressURL != "http://127.0.0.1:18080" {
-		t.Fatalf("its own setting wins: %q, %v", cfg.IngressURL, err)
-	}
-}
-
-// The game nights need two more addresses, which a deploy may come before.
-func TestConfigGameNights(t *testing.T) {
-	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off"}
-	if cfg, err := LoadConfig(env(base)); err != nil || cfg.GameNights() {
-		t.Fatalf("without them: %+v, %v", cfg, err)
-	}
-	base["DATA_PLATFORM_URL"] = "http://data-platform:8001"
-	if cfg, err := LoadConfig(env(base)); err != nil || cfg.GameNights() {
-		t.Fatalf("with the data platform's alone: %+v, %v", cfg, err)
-	}
-	base["FEATURES_SERVER_ENDPOINT"], base["FEATURES_TOKEN"] = "http://features:8080", "f"
-	cfg, err := LoadConfig(env(base))
-	if err != nil || !cfg.GameNights() || cfg.DataPlatformURL != "http://data-platform:8001" || cfg.FeaturesURL != "http://features:8080" ||
-		cfg.FeaturesToken != "f" {
-		t.Fatalf("with both: %+v, %v", cfg, err)
-	}
-	if cfg.Sources {
-		t.Fatal("the sources are here without being asked for")
-	}
-	for _, name := range []string{"DATA_PLATFORM_URL", "FEATURES_SERVER_ENDPOINT"} {
-		was := base[name]
-		base[name] = "features:8080"
-		if _, err := LoadConfig(env(base)); err == nil {
-			t.Fatalf("%s without a scheme accepted", name)
+	for _, c := range []struct{ admin, ingress, want string }{
+		{"", "", ""},
+		{"http://restate.railway.internal:9070", "", "http://restate.railway.internal:8080"},
+		{"http://restate.railway.internal:9070", "http://127.0.0.1:18080", "http://127.0.0.1:18080"}, // its own setting wins
+	} {
+		cfg, err := LoadConfig(env(map[string]string{"RESTATE_ADMIN_URL": c.admin, "RESTATE_INGRESS_URL": c.ingress}))
+		if err != nil || cfg.IngressURL != c.want {
+			t.Errorf("%+v: %q, %v", c, cfg.IngressURL, err)
 		}
-		base[name] = was
-	}
-}
-
-// The sources come with the game nights or not at all: a service that starts without
-// what they need would leave them to nobody once the clock has let go of them.
-func TestConfigSources(t *testing.T) {
-	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off",
-		"SOURCES_IN_FLOWS": "true"}
-	if _, err := LoadConfig(env(base)); err == nil {
-		t.Fatal("accepted without the game nights")
-	}
-	base["DATA_PLATFORM_URL"], base["FEATURES_SERVER_ENDPOINT"] = "http://data-platform:8001", "http://features:8080"
-	for raw, want := range map[string]bool{"true": true, "1": true, "false": false, "": false} {
-		base["SOURCES_IN_FLOWS"] = raw
-		if cfg, err := LoadConfig(env(base)); err != nil || cfg.Sources != want {
-			t.Fatalf("%q: %v, %v", raw, cfg.Sources, err)
-		}
-	}
-	base["SOURCES_IN_FLOWS"] = "yes please"
-	if _, err := LoadConfig(env(base)); err == nil {
-		t.Fatal("neither true nor false accepted")
 	}
 }

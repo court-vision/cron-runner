@@ -181,15 +181,6 @@ func TestRunCheckStatus(t *testing.T) {
 	}
 }
 
-func TestWithRequestTimeoutLeavesTheOriginal(t *testing.T) {
-	cfg := &config.Config{DataPlatformURL: "http://data.test", RequestTimeout: 30 * time.Second}
-	base := pipeline.NewClient(cfg, zerolog.New(io.Discard))
-	long := base.WithRequestTimeout(4 * time.Minute)
-	if base.RequestTimeout() != 30*time.Second || long.RequestTimeout() != 4*time.Minute {
-		t.Fatalf("timeouts = %v / %v, want 30s / 4m", base.RequestTimeout(), long.RequestTimeout())
-	}
-}
-
 // TestRunThen: Then gets each succeeded run's answer (the live-stats job hands
 // it to the live wire), and nothing from a failed run.
 func TestRunThen(t *testing.T) {

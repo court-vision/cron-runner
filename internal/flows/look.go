@@ -11,12 +11,11 @@ import (
 // looker is what Night, Morning, Calendar, Source and NewsReader share: an object whose
 // timer has the data platform look at what is due now, one thing a look. The answer
 // says when the object looks next (now, while there is more, so each thing done is a
-// step of its own) and what follows from it for the other objects (Serving.follow).
+// step of its own) and what follows from it for the other objects (follow).
 // The object works none of that out: the data platform does, from its own tables.
 type looker struct {
-	timer   timer
-	call    func(ctx context.Context, key string, look dataplatform.Look) (dataplatform.LookAnswer, error)
-	serving Serving
+	timer timer
+	call  func(ctx context.Context, key string, look dataplatform.Look) (dataplatform.LookAnswer, error)
 	// marks: the object keeps the mark each answer gives it, for the next look. A source's
 	// says how far it has passed on what it stored.
 	marks bool
@@ -54,7 +53,7 @@ func (l looker) look(ctx restate.ObjectContext, ask dataplatform.Look) (dataplat
 		next = answer.DueAt.UTC().Format(time.RFC3339)
 	}
 	ctx.Log().Info("looked", "object", l.timer.object, "key", key, "did", answer.Did, "next", next, "reprice", answer.Reprice)
-	l.serving.follow(ctx, l.timer.object, answer)
+	follow(ctx, l.timer.object, answer)
 	return answer, nil
 }
 

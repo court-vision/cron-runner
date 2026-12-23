@@ -18,7 +18,6 @@ import (
 // any save not answered with saved or refused, so settings never depend on this service.
 type Account struct {
 	Backend *Backend
-	Serving Serving
 }
 
 // AccountHandlers is every handler the object serves.
@@ -58,7 +57,7 @@ func (a Account) Save(ctx restate.ObjectContext, cmd backend.SaveSettings) (back
 	}
 	ctx.Log().Info("settings", "key", user, "kind", cmd.Kind, "outcome", answer.Outcome, "timed", len(answer.Timed))
 	for _, due := range answer.Timed {
-		a.Serving.time(ctx, string(due.Object), due.Key, due.DueAt)
+		giveTime(ctx, string(due.Object), due.Key, due.DueAt)
 	}
 	return answer, nil
 }

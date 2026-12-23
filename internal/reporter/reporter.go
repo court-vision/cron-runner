@@ -42,8 +42,8 @@ type RunReport struct {
 	ResponseSnippet *string   `json:"response_snippet,omitempty"`
 
 	// FromClock: the run was a clock tick (or a run by hand), or the read of a source
-	// that a clock's beat set off in the flows, not events. Only these ping the
-	// heartbeat. Not sent.
+	// that a clock's beat set off in the flows, not one a timer of the flows set off.
+	// Only these ping the heartbeat. Not sent.
 	FromClock bool `json:"-"`
 }
 
@@ -79,14 +79,12 @@ func New(baseURL, token string, log zerolog.Logger) *Reporter {
 	}
 }
 
-// SetHeartbeat turns on the heartbeat: after a clock run's success report
-// reaches the data-platform, raw gets a GET, at most once a minute. An outside
-// uptime monitor (Better Stack, Healthchecks) that hears nothing for a few
-// minutes tells the owner: the clock is down or hung, its clocks stopped, or
-// the data-platform can't take its reports. That is the one failure nothing
-// inside Railway can report, since the alerts come from these runs. Event runs
-// don't ping, so the listener alone can't keep the monitor quiet while the
-// clocks have stopped.
+// SetHeartbeat turns on the clock's heartbeat: after a run's success report
+// reaches the data-platform, or a source's beat the flows took, raw gets a GET, at
+// most once a minute. An outside uptime monitor (Better Stack, Healthchecks) that
+// hears nothing for a few minutes tells the owner: the clock is down or hung, or
+// neither the flows nor the data-platform can be reached. That is the one failure
+// nothing inside Railway can report, since the alerts come from these runs.
 //
 // The URL is the monitor's credential (anyone holding it can ping), so it must
 // be https, a redirect away from https is refused, and logs name its host only.
@@ -153,8 +151,8 @@ func heartbeatError(err error) string {
 }
 
 // Report sends a job run report asynchronously. It never blocks the caller.
-// fromClock says the run was a clock's (RunReport.FromClock) rather than events:
-// only those ping the heartbeat.
+// fromClock says the run was a clock's (RunReport.FromClock): only those ping the
+// heartbeat.
 func (r *Reporter) Report(jobName string, triggeredAt time.Time, completedAt time.Time,
 	durationMs int64, result string, httpStatus *int, attempts int,
 	errMsg *string, responseBody string, fromClock bool,

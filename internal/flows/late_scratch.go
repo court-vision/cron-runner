@@ -10,7 +10,7 @@ import (
 // LateScratch is one player on one night, keyed by the date and his id
 // (2026-12-25-1641705): the swap his changed verdict calls for, on every team that wants one.
 //
-// changed tells it of a change (Serving.follow). It keeps the newest, so a player ruled
+// changed tells it of a change (follow). It keeps the newest, so a player ruled
 // out and back in while the backend is busy is answered once, for what holds. fire
 // has the backend answer it: on each team the swap made or suggested, and its owner told. A
 // team that couldn't be answered yet has the same change asked for again when the

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"gofer/internal/config"
@@ -55,32 +54,6 @@ func NewClient(cfg *config.Config, log zerolog.Logger) *Client {
 	}
 }
 
-// WithRequestTimeout returns a copy of the client whose requests may each run
-// for d instead of REQUEST_TIMEOUT: for an endpoint that answers only when its
-// work is done (the news feed), so a slow run isn't cancelled and retried while
-// the first is still going. Retries, auth and logging are the same.
-func (c *Client) WithRequestTimeout(d time.Duration) *Client {
-	cp := *c
-	cp.httpClient = &http.Client{Timeout: d}
-	return &cp
-}
-
-// WithTarget returns a copy of the client that sends to another service
-// (baseURL, with token as its bearer): the features service for the engine's
-// reruns. Timeouts, retries and logging are the same.
-func (c *Client) WithTarget(baseURL, token string) *Client {
-	cp := *c
-	cp.baseURL = strings.TrimRight(baseURL, "/")
-	cp.authToken = token
-	return &cp
-}
-
-// BaseURL is the service this client sends to.
-func (c *Client) BaseURL() string { return c.baseURL }
-
-// RequestTimeout is how long each request may run.
-func (c *Client) RequestTimeout() time.Duration { return c.httpClient.Timeout }
-
 // Quiet reads a live-stats answer: the data-platform says no game is on, so
 // the run read nothing and the next can wait. Any other body, or one that isn't
 // that JSON, is not quiet.
@@ -103,21 +76,6 @@ func NewPrices(body string) bool {
 		return false
 	}
 	return env.Refreshed.Outcome == "morning" || env.Refreshed.Outcome == "rerun"
-}
-
-// RestUntil reads when an endpoint says it next has something to do
-// ({"data": {"rest_until": "2026-12-22T08:00:00Z"}}): zero when it says nothing
-// of it, or the body isn't that JSON.
-func RestUntil(body string) time.Time {
-	var env struct {
-		Data struct {
-			RestUntil time.Time `json:"rest_until"`
-		} `json:"data"`
-	}
-	if json.Unmarshal([]byte(body), &env) != nil {
-		return time.Time{}
-	}
-	return env.Data.RestUntil
 }
 
 // ReportedError reads a 2xx response body in the data-platform's envelope
@@ -219,8 +177,8 @@ func (c *Client) TriggerEndpoint(ctx context.Context, endpoint, correlationID st
 }
 
 // PostEndpoint is TriggerEndpoint with a JSON request body (nil = none, as
-// TriggerEndpoint sends): an event run sends the events that started it. The
-// body is sent again on each retry.
+// TriggerEndpoint sends): the plays reader names the games it asks for. The body
+// is sent again on each retry.
 func (c *Client) PostEndpoint(ctx context.Context, endpoint, correlationID string, body []byte) TriggerResult {
 	startTime := time.Now()
 	url := c.baseURL + endpoint

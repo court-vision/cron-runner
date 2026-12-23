@@ -20,7 +20,7 @@ import (
 //
 // Every run gets a fresh correlation id. It travels to the data-platform as
 // X-Correlation-ID (echoed on its http_request log line) and is logged here on
-// trigger_succeeded / trigger_failed, so one id joins a clock run to the
+// trigger_succeeded / trigger_failed, so one id joins a run to the
 // request it produced downstream.
 type TriggerTask struct {
 	Client   *pipeline.Client
@@ -70,33 +70,13 @@ func (t *TriggerTask) ReportName() string {
 	return jobNameFromEndpoint(t.Endpoint)
 }
 
-func (t *TriggerTask) Run(ctx context.Context) error {
-	_, err := t.run(ctx, nil)
-	return err
-}
+func (t *TriggerTask) Run(ctx context.Context) error { return t.RunWith(ctx, nil) }
 
 // RunWith is Run with a request body of the caller's: a call that says what it
 // asks for (the games whose plays are due).
 func (t *TriggerTask) RunWith(ctx context.Context, body []byte) error {
-	_, err := t.run(ctx, body)
-	return err
-}
-
-// run is RunWith, and hands back the answer of a run that succeeded.
-func (t *TriggerTask) run(ctx context.Context, body []byte) (string, error) {
 	cid := uuid.NewString()
 	log := t.Log.With().Str("correlation_id", cid).Logger()
-
-	// An event run sends the events that started it; a clock run sends no body.
-	events := EventsFrom(ctx)
-	if len(events) > 0 {
-		b, err := EventBody(events)
-		if err != nil {
-			return "", fmt.Errorf("encode events: %w", err)
-		}
-		body = b
-		log = log.With().Int("events", len(events)).Int64("first_event", events[0].ID).Logger()
-	}
 
 	triggeredAt := time.Now()
 	result := t.Client.PostEndpoint(ctx, t.Endpoint, cid, body)
@@ -140,7 +120,7 @@ func (t *TriggerTask) run(ctx context.Context, body []byte) (string, error) {
 			result.Attempts,
 			errMsg,
 			result.ResponseBody,
-			len(events) == 0, // a clock tick (or a run by hand): only these ping the heartbeat
+			true,
 		)
 	}
 
@@ -151,7 +131,7 @@ func (t *TriggerTask) run(ctx context.Context, body []byte) (string, error) {
 			Int("status_code", result.StatusCode).
 			Dur("duration", result.Duration).
 			Msg("trigger_failed")
-		return "", fmt.Errorf("trigger failed after %d attempts: %w", result.Attempts, result.Error)
+		return fmt.Errorf("trigger failed after %d attempts: %w", result.Attempts, result.Error)
 	}
 	log.Info().
 		Int("attempts", result.Attempts).
@@ -161,7 +141,7 @@ func (t *TriggerTask) run(ctx context.Context, body []byte) (string, error) {
 	if t.Then != nil {
 		t.Then(result.ResponseBody)
 	}
-	return result.ResponseBody, nil
+	return nil
 }
 
 // jobNameFromEndpoint extracts a short job name from the endpoint path,

@@ -14,11 +14,10 @@ import (
 // It has one key, for the one league there is.
 //
 // poke says that something changed: a night's box scores (Night), a look that moved
-// what the engine reads (looker), or a write to our own tables that the clock heard
-// of (a verdict, a note, the schedule). Pokes that come close together are one run:
-// the first sets a timer about two seconds out, and the ones after it find it set.
-// One that comes while a run is going sets a timer for another, since that run may
-// have read its tables already.
+// what the engine reads (looker), or a change made by hand (the data platform's
+// routes). Pokes that come close together are one run: the first sets a timer about
+// two seconds out, and the ones after it find it set. One that comes while a run is
+// going sets a timer for another, since that run may have read its tables already.
 //
 // When the engine published new prices the same run has the data platform keep what
 // they say of tonight's games, until every game of the day has begun: its answer

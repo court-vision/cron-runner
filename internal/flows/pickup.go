@@ -9,9 +9,8 @@
 // Restate's ingress, waiting for the answer. The object's first step stores the
 // row (the backend's write route, an upsert by that id), and its next line sends
 // fire to itself, delayed to the row's first attempt. Nothing else knows when
-// that is: no trigger, no due event, no clock. A pickup a stream lane decided on
-// is stored by the lane's step, and the lane's flow sends the object its time
-// (lane.go).
+// that is: no trigger and no clock. A pickup a stream lane decided on is stored by
+// the lane's step, and the lane's flow sends the object its time (lane.go).
 //
 // fire asks the backend to make one attempt. A row that is still pending after
 // it (ESPN busy, a waiver period, the day before's first tip not reached) answers
@@ -33,14 +32,13 @@
 // objects now have a time: the Morning after it (morning.go). What comes round by
 // the calendar is an object too (calendar.go). So each pipeline is a step that is
 // tried again on its own, nothing has to notice that the one before it is done, and
-// an object's state says what it waits for. The four are served once this service
-// has the data platform's and the features service's addresses (Services).
+// an object's state says what it waits for.
 //
 // An outside source is read on the clock's beat (source.go), and the look that read it
 // answers with everything that was stored since the last answer, by whoever: from there a
 // verdict goes to its player's LateScratch (late_scratch.go) and to the teams Dime runs
 // that have him (team.go), and news to the model that reads it (news_reader.go). No table's
-// trigger and no event says so. These are served with SOURCES_IN_FLOWS set.
+// trigger says so.
 //
 // Restate's ingress takes calls from anything on the private network, so the
 // commands run only when one of our services signed them (command.go); the handlers

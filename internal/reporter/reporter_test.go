@@ -159,11 +159,11 @@ func TestHeartbeat(t *testing.T) {
 		t.Fatalf("beats after a failure report = %d, want 0", got)
 	}
 
-	fromEvents := success
-	fromEvents.FromClock = false
-	r.send(fromEvents) // an event run: the listener alone must not keep the monitor quiet
+	fromATimer := success
+	fromATimer.FromClock = false
+	r.send(fromATimer) // the flows' own timer: alone it must not keep the monitor quiet
 	if got := beats.Load(); got != 0 {
-		t.Fatalf("beats after an event run = %d, want 0", got)
+		t.Fatalf("beats after a run no clock set off = %d, want 0", got)
 	}
 
 	r.send(success)

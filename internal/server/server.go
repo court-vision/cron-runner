@@ -17,14 +17,8 @@ import (
 type Server struct {
 	httpServer *http.Server
 	sched      *scheduler.Scheduler
-	events     func() any // the events listener's state; nil when it is off
 	version    string
 	log        zerolog.Logger
-}
-
-// SetEvents adds the events listener's state to GET /status. Call before Start.
-func (s *Server) SetEvents(status func() any) {
-	s.events = status
 }
 
 func New(port string, sched *scheduler.Scheduler, log zerolog.Logger) *Server {
@@ -88,7 +82,7 @@ type healthResponse struct {
 // Always 200 while the process runs: the scheduler has no external dependency
 // to gate on (the data-platform's own /health covers the database).
 //
-//	{"status":"ok","uptime":"3h12m5s","jobs":6,"version":"270eb2e"}
+//	{"status":"ok","uptime":"3h12m5s","jobs":5,"version":"270eb2e"}
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -104,14 +98,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // Returns scheduler uptime and per-job last_run, next_run, last_result, run_count.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	body := map[string]any{
+	json.NewEncoder(w).Encode(map[string]any{
 		"scheduler": "running",
 		"uptime":    s.sched.Uptime(),
 		"jobs":      s.sched.Statuses(),
-		"events":    map[string]any{"connected": false, "off": "no DATABASE_URL"},
-	}
-	if s.events != nil {
-		body["events"] = s.events()
-	}
-	json.NewEncoder(w).Encode(body)
+	})
 }
