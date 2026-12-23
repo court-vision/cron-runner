@@ -44,13 +44,30 @@ func TestAStepSendsTheTokenAndReadsTheAnswer(t *testing.T) {
 	}
 }
 
-// The object serves every command the backend sends, and its own timer: no more
-// and no fewer, since registration waits for exactly these.
-func TestTheObjectServesTheBackendsCommands(t *testing.T) {
-	def := Pickup{Backend: NewBackend("http://backend", "tok")}.Definition()
-	served := slices.Sorted(maps.Keys(def.Handlers()))
-	if def.Name() != backend.PickupObject || !slices.Equal(served, slices.Sorted(slices.Values(PickupHandlers))) {
-		t.Fatalf("%s serves %v, want %v", def.Name(), served, PickupHandlers)
+// Each object serves every command the backend sends it, and what the flows send
+// each other: no more and no fewer, since registration waits for exactly these.
+func TestTheObjectsServeTheBackendsCommands(t *testing.T) {
+	objects := Objects(NewBackend("http://backend", "tok"))
+	if len(objects) != len(Handlers()) {
+		t.Fatalf("%d objects served, %d registered", len(objects), len(Handlers()))
+	}
+	for _, def := range objects {
+		served := slices.Sorted(maps.Keys(def.Handlers()))
+		if want := Handlers()[def.Name()]; !slices.Equal(served, slices.Sorted(slices.Values(want))) {
+			t.Fatalf("%s serves %v, want %v", def.Name(), served, want)
+		}
+	}
+}
+
+func TestTheNextLookIsFurtherOutEachTimeInARow(t *testing.T) {
+	var usual Retry
+	for missed, want := range map[int]time.Duration{0: 30 * time.Second, 1: time.Minute, 3: 4 * time.Minute, 7: time.Hour, 1000: time.Hour} {
+		if got := usual.after(missed); got != want {
+			t.Errorf("after %d missed: %s, want %s", missed, got, want)
+		}
+	}
+	if got := (Timers{}).timer().retry.after(9); got != 5*time.Minute {
+		t.Errorf("the timers' list is asked for again after %s at most", got)
 	}
 }
 

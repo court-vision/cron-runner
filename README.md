@@ -60,7 +60,7 @@ gofer/
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
 │   ├── wire/                  # The live wire: sheet diffs, the stream hub and server, and the clock's forwarder
-│   ├── flows/                 # The durable flows Restate runs (the Pickup object), their backend steps, registration
+│   ├── flows/                 # The durable flows Restate runs (pickups, stream lanes, asks), their backend steps, registration
 │   └── logger/logger.go       # zerolog setup (JSON or console)
 ├── Dockerfile.clock           # One per service (Railway: RAILWAY_DOCKERFILE_PATH)
 ├── Dockerfile.live-wire
@@ -84,7 +84,6 @@ All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA ga
 | `playoffs` | event `playoffs.due` only (due event) | 06:00 UTC (2:00 AM EDT) each postseason morning | `/v1/internal/pipelines/playoffs` | No clock: the endpoint sets its own next look (`playoffs.due`, data-platform's `services/calendar_looks.py`): each morning whose night is in the postseason after this season's last regular-season night (75 days), before it the first postseason morning, otherwise again in 30 days. On a postseason morning it upserts `nba.playoff_series` from NBA SeriesStandings and starts the postseason box scores (`game_history`); otherwise it only writes the next look. A failed write of the next look answers `503`, so the event is sent again. Backend migration 0075 set it due once. Until 2026-12 a daily clock all year. |
 | `preseason-market` | event `preseason_market.due` only (due event) | 11:00 UTC (7:00 AM EDT) each day of Aug 15–Oct 31 | `/v1/internal/pipelines/preseason-market` | No clock: the endpoint sets its own next look (`preseason_market.due`): each morning of the draft-prep window, else the window's next opening. In the window it snapshots ESPN's draft market into `nba.draft_market` / `nba.player_projections` and builds Court Vision's preseason projection; outside it only writes the next look. Backend migration 0075 set it due once. Until 2026-12 a daily clock all year that also carried the only daily `player_profiles` run. |
 | `player-profiles` | `55 10 * * *` | daily 6:55 AM EDT (5:55 AM EST) | `/v1/internal/pipelines/player-profiles` | Every active player's team and profile (one NBA call, a few seconds) into `nba.player_profiles`, and a new player's `nba.players` row: the only daily read of who plays where. Five minutes before the preseason snapshot, which needs today's rosters. |
-| `scheduled-pickups` | events `pickup.due`, `lane.due` only (due events) | when a pending pickup or an active stream lane falls due | backend API `/v1/internal/jobs/pickups/run` | No clock: each pending scheduled pickup holds its attempt time (first attempt, retry or lease) and each active stream lane its next decision as a due event (backend migration 0069), and the job runs a second after one falls due, with the rows named. The backend makes those pickups and lane decisions and emails each owner the outcome; a row named but not due yet goes back on the bus at its time. At most 4 due events a call (each is a few ESPN calls); a burst (the rollover into a day) goes out 4 at a time. Its request gets 150 s. Registered only when `BACKEND_INTERNAL_URL` is set; without `DATABASE_URL` nothing starts it (a hand call with no body still takes every due row). Until step 4 a minute clock asked whether anything was due, about 1,440 calls a day that found nothing; until step 3 it went through the data-platform. |
 | `availability` | `*/2 * * * *` | every even minute, all day | `/v1/internal/pipelines/availability` | No-op (one `nba.games` read) unless a source is due: ESPN's injury list every 10 min and every tick in the 90 min before a tip, ESPN fantasy every 15 min on a game day from 11 AM ET (hourly otherwise), each game's box score in the 35 min before its tip. Writes only what changed to `nba.availability_reports` and the verdicts in `nba.player_availability`. Its slots assume even minutes. |
 | `dime-checkins` | events `checkin.due`, `checkin.stale`, `schedule.changed` (due events) | when a team's next check-in look falls due, a running check-in outlives its turn, or the schedule changes | backend API `/v1/internal/jobs/checkins/run` | No clock: each team with Dime's check-ins switched on holds its next look as a due event (backend migration 0070): when its next check-in opens (the morning one from 09:00 ET, the weekly one on a matchup's first day, pre-lock from 45 min before the first tip, the night follow-up from 06:00 ET), or, when one is due while another check-in runs on the team, that one's stale time (its end puts the look back on the bus sooner). The backend starts the check-in that is due on each team named, records the windows that closed as missed, and writes the team's next look. Each running check-in holds the time it counts as dead (`checkin.stale`): the backend fails it then, which frees its team. A change to the schedule looks at every team. In shadow: nothing is sent to ESPN. The turns run on in the backend, so the call answers at once. Registered only when `BACKEND_INTERNAL_URL` is set. Until step 4 every quarter hour, 96 calls a day that nearly always found nothing due; until step 3 through the data-platform. |
 | `news` | `*/5 * * * *` | every 5 minutes, all day | `/v1/internal/pipelines/news` | The news feed: ESPN's injury notes, Rotowire's newest items and a third of the ESPN per-player watch set (tracked rosters plus the most-rostered others) every tick, RealGM one tick in three, into `nba.news_items` with the players and teams each is about. What an item starts is an event: `news.to_read` for the news reader, `dime.news` for Dime. The data-platform counts ticks in 5-minute slots. |
@@ -94,14 +93,13 @@ All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA ga
 | `analyst` | event `boards.stored`, plus `30 10,15 * * *` | when the morning's boards are stored; fallbacks half an hour after each morning-build tick | `/v1/internal/pipelines/analyst?if_due=true` | The analyst's morning run (one AI read per short-listed player, a daily spend). `if_due`: starts it only when the projection and boards are in, none is running and none has succeeded today, and answers at once (the run takes minutes). The clock ticks start a run a failed one left due. |
 | `dime-events` | events `dime.news`, `dime.verdicts` | when news or a late scratch is about a player on a roster Dime listens on | backend API `/v1/internal/jobs/events/dime` | Each becomes an event on every team Dime runs that rosters the player; an event sent twice records nothing new. Both kinds are recorded only for players on the roster of a team that takes Dime's events, as Dime last read it (backend migration 0075); until 2026-12 it took every stored item and every `verdict.reaction`, and 125 of 125 calls on Dec 17 recorded nothing. Registered only when `BACKEND_INTERNAL_URL` is set. |
 | `late-scratch` | event `verdict.reaction` only | when the availability run records a late scratch | backend API `/v1/internal/jobs/events/late-scratch` | Each change is answered on every team whose Late scratches level is notify or act, in the order the verdicts changed, and the owner emailed. The backend answers each change once however often it is sent, and `500` when one must be sent again. Its request gets 9 minutes of the job's 10. Registered only when `BACKEND_INTERNAL_URL` is set. |
-| `dime-asks` | event `ask.due` only (due events) | when a waiting ask falls due | backend API `/v1/internal/jobs/asks/run` | No clock: each waiting ask holds its time as a due event (backend migration 0070), so it starts a second after its minute. The backend starts each ask named, once, as a check-in of its own: one Dime turn on the check-ins budget. One whose team has a check-in running waits until that check-in ends, which puts it back on the bus; one still waiting an hour past its time is missed. The turns run on in the backend, so the call answers at once. Registered only when `BACKEND_INTERNAL_URL` is set. Until step 4 every minute, about 1,440 calls a day that nearly always found nothing due; until step 3 through the data-platform. |
 | `question-retention` | `20 9 * * *` | daily 09:20 UTC | backend API `/v1/internal/jobs/ai/questions/redact` | Nulls the text and context of AI questions past 90 days; `500` when the sweep failed (the next day's tries again). Registered only when `BACKEND_INTERNAL_URL` is set (until step 3 each API worker ran the sweep in a loop of its own). |
 | `data-quality` | `CRON_TZ=America/New_York 0 7 * * *` | 7:00 AM ET (12:00 UTC in EST, 11:00 in EDT) | `/v1/internal/quality/run?triggered_by=gofer` | The morning check: the data-platform's quality suite (every table's structure, the last due night's tables against each other, and whether each pipeline ran when it was due), a few seconds of SQL. Its failures are the data-platform's to alert on: each critical check that failed pushes to the owners, and the warning checks that failed go in one email (only this run sends that list). The clock is the day turning: by 7 AM last night is due, so every morning has a night to check. Until 2026-12 a GitHub Actions schedule meant for 11:00 UTC that fired anywhere from 02:00 to 20:00 UTC. |
 
 Job-level settings that apply to all of the above:
 
 - **Singleton** — every job runs in `LimitModeReschedule`: if the previous run is still in flight, the new tick is skipped.
-- **Timeout** — every trigger job except `live-stats` cancels its request context after 5 minutes (`data-quality` after 3, `availability`, `dime-checkins`, `dime-asks`, `question-retention`, `engine-rerun`, `analyst` and `dime-events` after 2, `scheduled-pickups` after 3, `news` after 4, `late-scratch` after 10). The batch endpoints return immediately and do their work in the background, so this only bites if the data-platform is hung; `availability` and `news` answer when their pipeline finishes, and `scheduled-pickups` when the backend has made the pickups named and sent the emails. Some requests may run past `REQUEST_TIMEOUT`: `scheduled-pickups` 150 s, `dime-checkins` and `dime-asks` 45 s, `question-retention` 90 s, `data-quality` 2 minutes, `late-scratch` 9 minutes, and `news` its whole 4 minutes, so a slow tick isn't cancelled and retried while the first still runs, and a tick whose pipeline answered 200 with status `error` is reported as failed.
+- **Timeout** — every trigger job except `live-stats` cancels its request context after 5 minutes (`data-quality` after 3, `availability`, `dime-checkins`, `question-retention`, `engine-rerun`, `analyst` and `dime-events` after 2, `news` after 4, `late-scratch` after 10). The batch endpoints return immediately and do their work in the background, so this only bites if the data-platform is hung; `availability` and `news` answer when their pipeline finishes. Some requests may run past `REQUEST_TIMEOUT`: `dime-checkins` 45 s, `question-retention` 90 s, `data-quality` 2 minutes, `late-scratch` 9 minutes, and `news` its whole 4 minutes, so a slow tick isn't cancelled and retried while the first still runs, and a tick whose pipeline answered 200 with status `error` is reported as failed.
 - **Reporting** — after every run, `TriggerTask` POSTs a `RunReport` (`job_name`, timings, HTTP status, attempts, error, response snippet) to `/v1/internal/cron/job-runs`. The `job_name` is the registry name, which is what the data-platform dashboard keys on.
 
 All of this lives in one file: [`internal/jobs/registry.go`](internal/jobs/registry.go). The table above is asserted by `internal/jobs/registry_test.go`, so a schedule edit has to be made in both places.
@@ -114,7 +112,7 @@ A job can also be started by **events**: writes to our own tables, as opposed to
 - **The listener** ([`internal/events`](internal/events)) holds one `LISTEN cv_events` connection. A notify of a kind some job takes starts that job about 2 s later, so a burst of writes is one call. The call is the job's usual `POST`, with the events in the body: `{"trigger":"event","events":[{"id","kind","keys","at"}]}`. An endpoint may ignore the body; the event says what changed, and the endpoint still checks what it is asked.
 - **Handled, per job.** A run that succeeds records its events in `ops.events_handled` for that job; one event can feed several jobs. What a job is sent is always read from the table (its kinds, not yet handled by it, under 24 h old), so nothing depends on a notify arriving: every event job is caught up at connect (startup, reconnect) and on a 10-minute backstop tick, which also resends the events of a failed run. A failed run holds its job a minute: nothing is sent to it before then, whatever asks (a notify, the backstop, a connect), and anything asked for inside the hold goes when it ends, so a failing endpoint is called once a minute at most. Events past 14 days are deleted once a day.
 - **One run at a time.** An event run and a clock tick of the same job never overlap: the later one waits.
-- **Due events** (backend migrations 0069, 0070 and 0073, the plan's step 4). An event can carry `due_at`, the time it is for: a row whose own time is its trigger (a pickup's attempt time) writes one through `ops.emit_due(kind, keys, due_at)`, which replaces that row's unhandled due event (same kind and keys), and `ops.cancel_due(kind, keys)` drops it when the row is no longer due. Such an event is held until `due_at` passes by the database's clock, then sent like any other, with `due_at` in the body, however late (the 24 h catch-up does not apply). After every flush of a job the listener asks when its next due event falls and sets a timer for a second after it, so nothing polls for due rows; a restart loses none (the connect flush sets the timers again). A call that fails leaves its due events for the minute its job is held. Marking a call's events handled skips one the call's own write replaced (a claim moving a pickup's time to its lease's end). A job may cap the events one call carries (`Batch`: `scheduled-pickups` takes 4, `pre-game` 8). Due events are deleted 14 days after their time.
+- **Due events** (backend migrations 0069, 0070 and 0073, the plan's step 4). An event can carry `due_at`, the time it is for: a row whose own time is its trigger (a team's next check-in) writes one through `ops.emit_due(kind, keys, due_at)`, which replaces that row's unhandled due event (same kind and keys), and `ops.cancel_due(kind, keys)` drops it when the row is no longer due. Such an event is held until `due_at` passes by the database's clock, then sent like any other, with `due_at` in the body, however late (the 24 h catch-up does not apply). After every flush of a job the listener asks when its next due event falls and sets a timer for a second after it, so nothing polls for due rows; a restart loses none (the connect flush sets the timers again). A call that fails leaves its due events for the minute its job is held. Marking a call's events handled skips one the call's own write replaced (a claim moving a pickup's time to its lease's end). A job may cap the events one call carries (`Batch`: `scheduled-pickups` takes 4, `pre-game` 8). Due events are deleted 14 days after their time.
 - **Off without `DATABASE_URL`.** The listener needs Postgres; without it, jobs that also have a clock run on it alone.
 
 | Event kind | Written when | Jobs |
@@ -136,11 +134,8 @@ A job can also be started by **events**: writes to our own tables, as opposed to
 | `preseason_market.due` | no trigger: the preseason-market endpoint's next look, written with `ops.emit_due` (keys: none). Due event | `preseason-market` |
 | `playoffs.due` | no trigger: the playoffs endpoint's next look, written with `ops.emit_due` (keys: none). Due event | `playoffs` |
 | `boards.stored` | `nba.daily_rankings`: a board written or rewritten (keys: `dates`, `sources`), except the analyst's own boards (it names itself in their transaction, migration 0071), so its run does not start it again | `analyst` |
-| `pickup.due` | `usr.scheduled_pickups`, row by row: a pending pickup is due at the later of its first attempt and its retry or lease (`not_before_at`, `next_attempt_at`); a settled or cancelled one drops its event. Due event (keys: `pickups`) | `scheduled-pickups` |
-| `lane.due` | `usr.stream_lanes`, row by row: an active lane with a next decision is due then (`next_decision_at`, also its lease while a decision runs); a paused or ended one drops its event. Due event (keys: `lanes`) | `scheduled-pickups` |
-| `ask.due` | `usr.ai_asks`, row by row: a waiting ask is due at its time; one started, cancelled or closed drops its event. Due event (keys: `asks`) | `dime-asks` |
 | `checkin.due` | `usr.autopilot`, row by row: a team with check-ins on is due at its next look (`next_checkin_at`, written by the backend after each look); a paused team, or one with nothing ahead, drops its event. Due event (keys: `teams`) | `dime-checkins` |
-| `checkin.stale` | `usr.ai_checkins`, row by row: a running check-in is due at the time it counts as dead (`stale_at`, its turn's deadline and a margin); one that settles drops its event. A check-in leaving running puts its team's waiting asks and look back on the bus. Due event (keys: `checkins`) | `dime-checkins` |
+| `checkin.stale` | `usr.ai_checkins`, row by row: a running check-in is due at the time it counts as dead (`stale_at`, its turn's deadline and a margin); one that settles drops its event. A check-in leaving running puts its team's look back on the bus (the backend tells the team's `Ask` object itself). Due event (keys: `checkins`) | `dime-checkins` |
 | `verdict.reaction` | no trigger: the availability run records it with `ops.emit_event` when a verdict changes to out, doubtful or available for a game not yet tipped (a verdict written the evening before counts on its game's day). Keys: `players`, `dates`, and `changes`, each `{player_id, game_date, verdict, previous_verdict, reason, source, changed_at}` | `late-scratch` (Dime's copy is `dime.verdicts`) |
 
 Keys are sorted arrays of what the write touched. The same kind and keys from several statements of one transaction (a snapshot stored in batches) is one event.
@@ -187,7 +182,7 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 | `DATABASE_URL` | no | — | Postgres, for the events listener (`LISTEN cv_events`, `ops.events`). On Railway a reference to the Postgres service's private URL. Unset: no events, clocks only. |
 | `FEATURES_SERVER_ENDPOINT` | no | — | Origin of the **features** service (the pricing engine), for `engine-rerun`. The backend's variable of the same name. Unset: that job is not registered. |
 | `FEATURES_TOKEN` | no | — | Bearer token for the features service; the backend's variable of the same name. |
-| `BACKEND_INTERNAL_URL` | no, but set it | — | Origin of the **backend API**, for `scheduled-pickups`, `dime-checkins`, `dime-asks`, `question-retention`, `dime-events` and `late-scratch` (sent `PIPELINE_API_TOKEN`). The data-platform's variable of the same name. Unset: those jobs are not registered, so nothing makes the scheduled pickups or starts Dime's turns. |
+| `BACKEND_INTERNAL_URL` | no, but set it | — | Origin of the **backend API**, for `dime-checkins`, `question-retention`, `dime-events` and `late-scratch` (sent `PIPELINE_API_TOKEN`). The data-platform's variable of the same name. Unset: those jobs are not registered, so nothing starts Dime's check-ins. |
 | `LIVE_WIRE_URL` | no | — | Origin of the **live wire** (see **The live wire**), on Railway's private network. Each live-stats answer's sheet is sent to `$LIVE_WIRE_URL/v1/sheet`. Unset (or no token): the sheets go nowhere. |
 | `LIVE_WIRE_TOKEN` | no | — | Bearer token for the live wire; a reference to the wire's variable of the same name. |
 | `MAX_RETRIES` | no | `3` | Retries per trigger on network errors, `429`, and `5xx`. |
@@ -261,8 +256,8 @@ Scheduler uptime plus the runtime state of every registered job — `next_run` f
     "since": "2026-11-01T00:00:04Z",
     "last_notify": "2026-11-01T08:52:01Z",
     "notifies": 412,
-    "jobs": ["post-game", "daily-rankings", "engine-rerun", "scheduled-pickups"],
-    "next_due": { "post-game": "2026-11-01T06:31:01Z", "scheduled-pickups": "2026-11-01T23:05:01Z" }
+    "jobs": ["post-game", "daily-rankings", "engine-rerun", "pre-game"],
+    "next_due": { "post-game": "2026-11-01T06:31:01Z", "pre-game": "2026-11-01T20:30:01Z" }
   }
 }
 ```
@@ -371,8 +366,8 @@ Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.live-
 
 Restate runs the work that touches several services as durable flows: each step's result is
 saved before the next line runs, and a flow that has to wait (until a pickup's time, say) holds a
-timer in Restate instead of a row on the event bus. The plan is Backboard row `restate-flows`;
-this is its step 1, the pilot: scheduled pickups on James's Finest Team (21) and Minomjep (24).
+timer in Restate instead of a row on the event bus. The plan is Backboard row `restate-flows`. So far:
+every scheduled pickup, every stream lane, and everything a user asks Dime to do at a time.
 
 ```
 the desk ── POST /teams/{id}/pickups ──► backend (checks it, takes an id from the table's sequence)
@@ -381,24 +376,38 @@ the desk ── POST /teams/{id}/pickups ──► backend (checks it, takes an 
                                          restate (Dockerfile.restate) ── calls ──► flows (cmd/flows)
                                                                                      │ step "write": POST backend /v1/internal/flows/pickups/{id}/write
                                                                                      │ then a delayed "fire" to itself, for the first attempt
-                                         ... at that time ...                        │ step "attempt": POST .../attempt (the executor's own attempt)
+                                         ... at that time ...                        │ step "attempt": POST .../attempt
                                                                                      ▼ still pending: "fire" again at its retry time; ended: cleared
 ```
 
-The Pickup object (`internal/flows/pickup.go`) has three handlers: `schedule` and `cancel`, the
-commands the backend sends through Restate's ingress, and `fire`, its private timer. One handler
-runs at a time per pickup, so a cancel waits for a running attempt. The steps are the backend's
-routes (`/v1/internal/flows/...`, pipeline token): every business outcome is a 200 answer, so
-Restate retries a step only when the call itself failed: three tries for a cancel and backoff up to six
-hours for the write. An attempt is one call: one that fails (the backend down, or refusing the call) is
+| Object | Key | Commands (the backend sends them) | What `fire`, its timer, does |
+|---|---|---|---|
+| `Pickup` ([`pickup.go`](internal/flows/pickup.go)) | a pickup's id | `schedule`, `cancel` | one attempt at the pickup |
+| `Lane` ([`lane.go`](internal/flows/lane.go)) | a team's id | `start`, `change` (pause, resume, stop, where its owner hears of it) | the team's due decisions, all together; a switch is a pickup, whose own object is sent its time |
+| `Ask` ([`ask.go`](internal/flows/ask.go)) | a team's id | `schedule`, `cancel`, `look` (a check-in on the team ended: the asks waiting for it can go) | starts the team's asks that are due |
+| `Timers` ([`timers.go`](internal/flows/timers.go)) | `rows` | none: `restore` is called by this service when it starts, or by hand | reads every timer the rows call for and sends each object its time |
+
+One handler runs at a time per key, so a cancel waits for a running attempt. The steps are the backend's
+routes (`/v1/internal/flows/...`, pipeline token): every business outcome is a 200 answer that says when
+the object is due next, so a step is tried again only when the call itself failed: three tries for a cancel,
+backoff up to six hours for a pickup's write, and twelve seconds for a lane's or an ask's (past its caller's
+wait the step would only answer `late`; the object then looks again soon, since it can't know whether the
+write got in). A timer's look is one call: one that fails (the backend down, or refusing the call) is
 timed again for later, 30 seconds out and doubling to an hour, for as long as it keeps failing, so the
-object is free for a cancel the moment a call ends and a pickup on Restate never loses its timer; the first attempt the backend answers settles a row past its deadline. The
-object's state shows `missed` (failed attempts in a row) and `due_at` meanwhile, and each miss logs an
-error. The backend waits on a schedule only so long; if the answer
-doesn't come, it settles the pickup in the database itself (the row if the write got in, otherwise a
-cancelled row under its id that a late write finds and leaves untimed), so the desk and the object
-always agree. The rows the object times say `timed_by = 'restate'`
-(backend migration 0077): they record no due event, and the clock's pickup runs never claim them.
+object is free for a command the moment a call ends and never loses its timer; the first attempt the
+backend answers settles a pickup past its deadline. The object's state shows `missed` (failed looks in a
+row) and `due_at` meanwhile, and each miss logs an error.
+
+The backend waits on a command only so long. If a pickup's answer doesn't come, it settles the pickup in
+the database itself (the row if the write got in, otherwise a cancelled row under its id that a late write
+finds and leaves untimed); a lane's start or an ask is good until its caller stops waiting, and then the
+database says whether it got in. So the desk and the object always agree.
+
+**What the timers are is written in the database.** Each time the service starts, once Restate lists it, it
+calls `Timers/rows/restore`: the backend lists every pending pickup, active lane and waiting ask with its
+time (`/v1/internal/flows/timers`), and each object is sent its own, which it keeps unless it already holds
+one as soon. So a row stored outside the flows, moved by hand, or lost with Restate's storage is timed again
+by the next deploy at the latest, and at once by calling `Timers` / `rows` / `restore` in Restate's UI.
 
 The flows service holds nothing between calls and polls nothing. At startup it registers itself
 with Restate's admin API (once; retried for three minutes until Restate lists this build's
@@ -410,6 +419,7 @@ lists it, the process exits with an error and Railway starts it again.
 | `BACKEND_INTERNAL_URL` | required | The backend's private URL (`http://${{api.RAILWAY_PRIVATE_DOMAIN}}:${{api.PORT}}`). |
 | `PIPELINE_API_TOKEN` | required | The bearer the step routes take (a reference to the api's). |
 | `RESTATE_ADMIN_URL` | — | Restate's admin API (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:9070`). Unset: no registration. |
+| `RESTATE_INGRESS_URL` | the admin API's host, port 8080 | Restate's ingress, where it asks for the timers to be restored. |
 | `FLOWS_SELF_URL` | `http://$RAILWAY_PRIVATE_DOMAIN:$PORT` | This service, as Restate reaches it. |
 | `RESTATE_IDENTITY_KEYS` | required | Restate's request identity public key (`publickeyv1_...`; comma-separated while a key rotates): only requests Restate signed are served (anything else gets a 401 before a handler runs; `/health` stays open). `off` serves any caller, with a warning at startup: for a local run only. |
 | `PORT` | `9080` | |
@@ -425,23 +435,24 @@ Who can do what on the private network. Restate has no authentication of its own
 its admin API (by design: its docs leave that to the network), and Railway's private network reaches
 every service in the project. So the checks are ours:
 
-- A command (`schedule`, `cancel`) runs only when the backend signed it: the `x-cv-command` header is
-  `v1=` and the HMAC-SHA256, under the pipeline token, of `Pickup/{id}/{handler}`, a newline and the
-  body as sent (`internal/flows/command.go`). Anything else is a terminal 401 before any step, so a
-  service without the token can't reach the step routes through flows. `fire` is private to Restate.
+- A command (a pickup's `schedule`, a lane's `start`) runs only when the backend signed it: the
+  `x-cv-command` header is `v1=` and the HMAC-SHA256, under the pipeline token, of
+  `{Object}/{key}/{handler}`, a newline and the body as sent (`internal/flows/command.go`). Anything else is
+  a terminal 401 before any step, so a service without the token can't reach the step routes through flows.
+  What the flows send each other (`fire`, `time`, `drop`) is private to Restate. `Timers`' `restore` is
+  open: all it can do is set the timers to what the database says.
 - flows serves only what Restate signed (request identity, above), so a call that skips Restate can't
   run a handler either.
 - The admin API (9070: registering deployments, the UI, the object state) has no credential. A peer
-  that reaches it can read pickups' state (ids, players, times) and re-register or remove the
-  deployment, which stops the pilot's pickups; it can't sign a command or call the backend's step
+  that reaches it can read the objects' state (ids, times) and the messages they were sent, and
+  re-register or remove the deployment, which stops every flow; it can't sign a command or call the backend's step
   routes, so it can't move a roster. It has no public domain; keeping it that way, and the project's
   services our own, is the boundary.
 
-An operator who cancels a running `fire` in Restate's UI stops that pickup's only timer: the object
-shows `stopped: true` and no `due_at`, and the row stays pending in the backend. To hand it back to the
-event bus, so the executor's runs take it at its time:
-`UPDATE usr.scheduled_pickups SET timed_by = 'events' WHERE id = <id> AND status = 'pending' AND timed_by = 'restate';`
-(migration 0077's trigger records its due event). A cancel from the desk still works on it.
+An operator who cancels a running `fire` in Restate's UI stops that object's only timer: it
+shows `stopped: true` and no `due_at`, and the rows stay as they are in the backend. A cancel or any other
+command from the desk still works on it. Its timer comes back when `Timers/rows/restore` is called, which
+the next deploy of this service does by itself, so to call a pickup off, cancel it on the desk.
 
 Deploys: an invocation can outlive a deploy (the write retries for up to six hours), and Restate retries it
 at the same address, so it replays its journal on the new build. A change to the order, names or inputs of
@@ -465,13 +476,12 @@ and the private domain resolves only once a deployment is up. If the flows servi
 Restate is down, it exits after its three minutes of registering and Railway restarts it (a
 registration is kept on Restate's volume, so this is only a first-boot or lost-volume matter). `flows` with
 `RAILWAY_DOCKERFILE_PATH=Dockerfile.flows`, the variables above, health check `/health`, no public
-domain. The backend's `RESTATE_INGRESS_URL` (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:8080`)
-turns the pilot on; removing it turns it off for new pickups (pending ones go back to the events
-with the update in migration 0077's header).
+domain. The backend's `RESTATE_INGRESS_URL` (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:8080`) is
+where it sends the commands; without it in production it refuses them.
 
 Locally: `go test ./internal/flows/` runs the unit tests; with `RESTATE_SERVER_BIN` set to a
 `restate-server` binary (the npm package `@restatedev/restate-server-linux-x64`, as CI fetches it)
-it also runs the object end to end against a fake backend.
+it also runs the objects end to end against a fake backend.
 
 ## Logging
 

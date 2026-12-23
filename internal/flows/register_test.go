@@ -24,7 +24,7 @@ func TestRegistrationWaitsForThisBuildsHandlers(t *testing.T) {
 		uri, _ = body["uri"].(string)
 		handlers := []map[string]string{{"name": "schedule"}, {"name": "cancel"}}
 		if asked.Add(1) >= 3 {
-			handlers = append(handlers, map[string]string{"name": "fire"})
+			handlers = append(handlers, map[string]string{"name": "fire"}, map[string]string{"name": "time"}, map[string]string{"name": "drop"})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "dp_1", "services": []any{
 			map[string]any{"name": "Pickup", "handlers": handlers}}})

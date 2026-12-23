@@ -1,8 +1,8 @@
 // Command flows serves the durable flows to Restate (Backboard row
 // restate-flows): its own Railway service, built from this repo with
 // RAILWAY_DOCKERFILE_PATH=Dockerfile.flows. Restate calls it; it polls nothing
-// and holds nothing between calls (each object's state is Restate's). Step 1,
-// the pilot: the Pickup object. See internal/flows.
+// and holds nothing between calls (each object's state is Restate's). See
+// internal/flows.
 package main
 
 import (
@@ -18,7 +18,6 @@ import (
 	"gofer/internal/flows"
 	"gofer/internal/logger"
 
-	"github.com/court-vision/typestry/go/backend"
 	"github.com/restatedev/sdk-go/server"
 )
 
@@ -33,8 +32,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	pickup := flows.Pickup{Backend: flows.NewBackend(cfg.BackendURL, cfg.Token)}
-	endpoint := server.NewRestate().Bind(pickup.Definition())
+	endpoint := server.NewRestate()
+	for _, object := range flows.Objects(flows.NewBackend(cfg.BackendURL, cfg.Token)) {
+		endpoint = endpoint.Bind(object)
+	}
 	if cfg.LogJSON {
 		// The SDK's own lines (each invocation handled, retried, ended) as JSON too; replays stay quiet.
 		endpoint = endpoint.WithLogger(slog.NewJSONHandler(os.Stdout, nil), true)
@@ -58,20 +59,26 @@ func main() {
 	// never listed can't serve anything, so when it runs out the process exits
 	// with an error and Railway starts it again (its restart policy), rather than
 	// looking healthy. With no admin address there is nothing to register with.
+	// Once registered, it has the timers the database calls for set again
+	// (flows.Timers): the one thing it starts by itself.
 	unregistered := make(chan struct{})
 	if cfg.AdminURL != "" {
 		go func() {
 			regCtx, done := context.WithTimeout(ctx, 3*time.Minute)
 			defer done()
-			if !(flows.Register{
+			registered := flows.Register{
 				AdminURL: cfg.AdminURL,
 				SelfURL:  cfg.SelfURL,
-				Want:     map[string][]string{backend.PickupObject: flows.PickupHandlers},
+				Want:     flows.Handlers(),
 				Log:      log,
 				First:    2 * time.Second,
 				Every:    5 * time.Second,
 				Attempts: 36,
-			}.Run(regCtx)) && ctx.Err() == nil {
+			}.Run(regCtx)
+			switch {
+			case registered:
+				flows.AskToRestore(ctx, cfg.IngressURL, log)
+			case ctx.Err() == nil:
 				close(unregistered)
 			}
 		}()
