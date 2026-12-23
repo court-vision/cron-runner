@@ -50,3 +50,17 @@ jobs:
           docker build -q -f Dockerfile.live-wire -t live-wire .
           docker build -q -f Dockerfile.flows -t flows .
           docker build -q -f Dockerfile.restate -t restate .
+
+  # Who reads which message is found in the readers' code, for the ops dashboard's Messages page.
+  messages:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Say which messages each program here uses
+        uses: court-vision/typestry/uses@6c388b96679b12578e0b1ec7bc55d861b261f20a
+        with:
+          reader: gofer
+          key: ${{ secrets.TYPESTRY_DEPLOY_KEY }}
