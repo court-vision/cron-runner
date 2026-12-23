@@ -2,6 +2,7 @@ package flows
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 )
@@ -12,6 +13,7 @@ type Config struct {
 	BackendURL string // BACKEND_INTERNAL_URL: the backend's step routes
 	Token      string // PIPELINE_API_TOKEN: the bearer the step routes take
 	AdminURL   string // RESTATE_ADMIN_URL: where to register (unset: don't)
+	IngressURL string // RESTATE_INGRESS_URL, else the admin's host on 8080: where to ask for the timers
 	SelfURL    string // FLOWS_SELF_URL, else http://{RAILWAY_PRIVATE_DOMAIN}:{Port}
 	// RESTATE_IDENTITY_KEYS: Restate's request identity public keys
 	// (publickeyv1_..., comma-separated while a key rotates): only requests
@@ -49,6 +51,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			cfg.SelfURL = "http://" + host + ":" + cfg.Port
 		}
 	}
+	if cfg.IngressURL = getenv("RESTATE_INGRESS_URL"); cfg.IngressURL == "" {
+		if u, err := url.Parse(cfg.AdminURL); err == nil && u.Hostname() != "" {
+			u.Host = net.JoinHostPort(u.Hostname(), "8080") // one Restate node serves both
+			cfg.IngressURL = u.Scheme + "://" + u.Host
+		}
+	}
 	if cfg.BackendURL == "" || cfg.Token == "" {
 		return cfg, fmt.Errorf("BACKEND_INTERNAL_URL and PIPELINE_API_TOKEN are required")
 	}
@@ -56,7 +64,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return cfg, fmt.Errorf("RESTATE_IDENTITY_KEYS is required (Restate's public key, publickeyv1_...; " +
 			"off serves unsigned requests, for a local run only)")
 	}
-	for name, raw := range map[string]string{"BACKEND_INTERNAL_URL": cfg.BackendURL, "RESTATE_ADMIN_URL": cfg.AdminURL, "FLOWS_SELF_URL": cfg.SelfURL} {
+	for name, raw := range map[string]string{"BACKEND_INTERNAL_URL": cfg.BackendURL, "RESTATE_ADMIN_URL": cfg.AdminURL,
+		"RESTATE_INGRESS_URL": cfg.IngressURL, "FLOWS_SELF_URL": cfg.SelfURL} {
 		if raw == "" {
 			continue
 		}

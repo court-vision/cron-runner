@@ -62,9 +62,7 @@ var expected = []struct {
 	{"news-claims", "", false, true, 5 * time.Minute, "/v1/internal/pipelines/news-claims"},
 	{"analyst", "30 10,15 * * *", false, true, 2 * time.Minute, "/v1/internal/pipelines/analyst?if_due=true"},
 	{"data-quality", "CRON_TZ=America/New_York 0 7 * * *", false, true, 3 * time.Minute, "/v1/internal/quality/run?triggered_by=gofer"},
-	{"scheduled-pickups", "", false, true, 3 * time.Minute, "/v1/internal/jobs/pickups/run"},
 	{"dime-checkins", "", false, true, 2 * time.Minute, "/v1/internal/jobs/checkins/run"},
-	{"dime-asks", "", false, true, 2 * time.Minute, "/v1/internal/jobs/asks/run"},
 	{"question-retention", "20 9 * * *", false, true, 2 * time.Minute, "/v1/internal/jobs/ai/questions/redact"},
 	{"dime-events", "", false, true, 2 * time.Minute, "/v1/internal/jobs/events/dime"},
 	{"late-scratch", "", false, true, 10 * time.Minute, "/v1/internal/jobs/events/late-scratch"},
@@ -77,9 +75,7 @@ var requestTimeouts = map[string]time.Duration{
 	"pre-game":           4 * time.Minute,
 	"news":               4 * time.Minute,
 	"news-claims":        4 * time.Minute,
-	"scheduled-pickups":  150 * time.Second,
 	"dime-checkins":      45 * time.Second,
-	"dime-asks":          45 * time.Second,
 	"question-retention": 90 * time.Second,
 	"late-scratch":       9 * time.Minute,
 	"data-quality":       2 * time.Minute,
@@ -91,9 +87,7 @@ var checked = map[string]bool{"news": true, "news-claims": true}
 // bases are the jobs that call a service other than the data-platform.
 var bases = map[string]string{
 	"engine-rerun":       "http://features.test",
-	"scheduled-pickups":  "http://api.test",
 	"dime-checkins":      "http://api.test",
-	"dime-asks":          "http://api.test",
 	"question-retention": "http://api.test",
 	"dime-events":        "http://api.test",
 	"late-scratch":       "http://api.test",
@@ -260,18 +254,16 @@ func TestScheduleNextFire(t *testing.T) {
 // eventJobs mirrors the registry's On lists: which jobs events start, and on
 // which kinds (ops.events.kind, written by the triggers in backend migrations).
 var eventJobs = map[string][]string{
-	"pre-game":          {"pre_game.due", "schedule.changed"},
-	"post-game":         {"slate.final", "post_game.due"},
-	"daily-rankings":    {"daily_rankings.due"},
-	"scheduled-pickups": {"pickup.due", "lane.due"},
-	"dime-checkins":     {"checkin.due", "checkin.stale", "schedule.changed"},
-	"dime-asks":         {"ask.due"},
-	"news-claims":       {"news.to_read"},
-	"analyst":           {"boards.stored"},
-	"dime-events":       {"dime.news", "dime.verdicts"},
-	"playoffs":          {"playoffs.due"},
-	"preseason-market":  {"preseason_market.due"},
-	"late-scratch":      {"verdict.reaction"},
+	"pre-game":         {"pre_game.due", "schedule.changed"},
+	"post-game":        {"slate.final", "post_game.due"},
+	"daily-rankings":   {"daily_rankings.due"},
+	"dime-checkins":    {"checkin.due", "checkin.stale", "schedule.changed"},
+	"news-claims":      {"news.to_read"},
+	"analyst":          {"boards.stored"},
+	"dime-events":      {"dime.news", "dime.verdicts"},
+	"playoffs":         {"playoffs.due"},
+	"preseason-market": {"preseason_market.due"},
+	"late-scratch":     {"verdict.reaction"},
 	"engine-rerun": {
 		"game_logs.stored", "verdict.changed", "note.changed",
 		"schedule.changed", "player_team.changed", "projections.stored", "box_scores.stored",
@@ -297,10 +289,9 @@ func TestEventJobs(t *testing.T) {
 	if got := sched.EventJobs(); len(got) != len(eventJobs) {
 		t.Errorf("scheduler's event jobs = %v, want %v", got, eventJobs)
 	}
-	// Each pickups call is a few ESPN calls a row: four due events at most. Each
-	// pre-game team is a backend call or two: eight teams a call.
-	if got := sched.EventBatches(); len(got) != 2 || got["scheduled-pickups"] != 4 || got["pre-game"] != 8 {
-		t.Errorf("event batches = %v, want scheduled-pickups 4 and pre-game 8", got)
+	// Each pre-game team is a backend call or two: eight teams a call.
+	if got := sched.EventBatches(); len(got) != 1 || got["pre-game"] != 8 {
+		t.Errorf("event batches = %v, want pre-game 8", got)
 	}
 }
 
@@ -330,7 +321,7 @@ func TestOnlyTheRerunIsFollowed(t *testing.T) {
 }
 
 // apiJobs are the jobs that call the backend API.
-var apiJobs = []string{"scheduled-pickups", "dime-checkins", "dime-asks", "question-retention", "dime-events", "late-scratch"}
+var apiJobs = []string{"dime-checkins", "question-retention", "dime-events", "late-scratch"}
 
 // Without the features service's or the backend API's address their jobs are
 // left out, and every other job is as before.

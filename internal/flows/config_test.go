@@ -52,3 +52,20 @@ func TestConfigIdentityKeys(t *testing.T) {
 		t.Fatalf("off = %q, unsigned %v, %v", cfg.IdentityKeys, cfg.Unsigned, err)
 	}
 }
+
+// One Restate node serves its admin API and its ingress, so the ingress needs no
+// setting of its own.
+func TestTheIngressIsTheAdminsHost(t *testing.T) {
+	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off"}
+	if cfg, err := LoadConfig(env(base)); err != nil || cfg.IngressURL != "" {
+		t.Fatalf("with no admin: %q, %v", cfg.IngressURL, err)
+	}
+	base["RESTATE_ADMIN_URL"] = "http://restate.railway.internal:9070"
+	if cfg, err := LoadConfig(env(base)); err != nil || cfg.IngressURL != "http://restate.railway.internal:8080" {
+		t.Fatalf("from the admin's: %q, %v", cfg.IngressURL, err)
+	}
+	base["RESTATE_INGRESS_URL"] = "http://127.0.0.1:18080"
+	if cfg, err := LoadConfig(env(base)); err != nil || cfg.IngressURL != "http://127.0.0.1:18080" {
+		t.Fatalf("its own setting wins: %q, %v", cfg.IngressURL, err)
+	}
+}

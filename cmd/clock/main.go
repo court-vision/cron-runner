@@ -55,14 +55,14 @@ func main() {
 	} else {
 		log.Warn().Str("event", "engine_rerun_off").Msg("FEATURES_SERVER_ENDPOINT is not set: the engine-rerun job is not registered")
 	}
-	// The backend API: the scheduled pickups, Dime's check-ins, asks and events,
-	// the late-scratch swap and the question retention sweep run only when
-	// the clock knows where it is (the same pipeline token).
+	// The backend API: Dime's check-ins and events, the late-scratch swap and
+	// the question retention sweep run only when the clock knows where it is
+	// (the same pipeline token).
 	var api *pipeline.Client
 	if cfg.APIURL != "" {
 		api = client.WithTarget(cfg.APIURL, cfg.PipelineAuth)
 	} else {
-		log.Warn().Str("event", "api_jobs_off").Msg("BACKEND_INTERNAL_URL is not set: the backend's jobs (scheduled-pickups, dime-checkins, dime-asks, question-retention, dime-events, late-scratch) are not registered")
+		log.Warn().Str("event", "api_jobs_off").Msg("BACKEND_INTERNAL_URL is not set: the backend's jobs (dime-checkins, question-retention, dime-events, late-scratch) are not registered")
 	}
 	// The live wire: each live-stats answer's sheet goes on to it, and so do the
 	// plays, off the jobs' path (the forwarder sends; a job only hands over).
@@ -113,7 +113,7 @@ func main() {
 		}()
 	} else {
 		close(listenerDone)
-		// A job with a clock runs on it alone; one with no clock (scheduled-pickups) does not run at all.
+		// A job with a clock runs on it alone; one with no clock (dime-checkins) does not run at all.
 		var idle []string
 		for _, st := range sched.Statuses() {
 			if st.Schedule == "" && len(st.On) > 0 {

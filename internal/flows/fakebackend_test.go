@@ -2,7 +2,9 @@ package flows
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,8 +13,9 @@ import (
 	"github.com/court-vision/typestry/go/backend"
 )
 
-// fakeBackend stands in for the backend's three pickup step routes: rows in
-// memory, attempts scripted per pickup, every call counted.
+// fakeBackend stands in for the backend's step routes. The pickups' three have
+// rows in memory, attempts scripted per pickup, every call counted; any other
+// route answers what a test says it does (answers).
 type fakeBackend struct {
 	mu      sync.Mutex
 	token   string
@@ -21,6 +24,47 @@ type fakeBackend struct {
 	calls   []string            // "<route> <id>"
 	holding string              // the pickup whose attempt a "hold" step keeps waiting
 	release chan struct{}       // lets it go on to its next step
+
+	said map[string][]any // per path: what each call in turn is answered (the last one from then on): a
+	// message, or an HTTP code that refuses the call
+	asked map[string][]string // per path: the bodies it was sent
+}
+
+// answers scripts a route: what each call to path is answered, in turn, the last
+// one from then on. An int refuses the call with that HTTP code.
+func (f *fakeBackend) answers(path string, said ...any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.said[path], f.asked[path] = said, nil
+}
+
+// askedOf is the bodies path was sent since it was scripted.
+func (f *fakeBackend) askedOf(path string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.asked[path])
+}
+
+// say answers a scripted route, and says whether path is one.
+func (f *fakeBackend) say(w http.ResponseWriter, path string, body io.Reader) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	said := f.said[path]
+	if len(said) == 0 {
+		return false
+	}
+	raw, _ := io.ReadAll(body)
+	f.asked[path] = append(f.asked[path], string(raw))
+	if len(said) > 1 {
+		f.said[path] = said[1:]
+	}
+	if code, refused := said[0].(int); refused {
+		http.Error(w, `{"message":"refused"}`, code)
+		return true
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "message": "", "data": said[0]})
+	return true
 }
 
 type fakeRow struct {
@@ -35,7 +79,7 @@ type fakeRow struct {
 
 func newFakeBackend(token string) *fakeBackend {
 	return &fakeBackend{token: token, rows: map[string]*fakeRow{}, scripts: map[string][]string{},
-		release: make(chan struct{})}
+		release: make(chan struct{}), said: map[string][]any{}, asked: map[string][]string{}}
 }
 
 func (f *fakeBackend) isHolding(id string) bool {
@@ -107,6 +151,9 @@ func answerOf(outcome backend.PickupOutcome, r *fakeRow, refusal *backend.Pickup
 }
 
 func (f *fakeBackend) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.Header.Get("Authorization") == "Bearer "+f.token && f.say(w, req.URL.Path, req.Body) {
+		return
+	}
 	parts := strings.Split(strings.Trim(req.URL.Path, "/"), "/") // v1 internal flows pickups {id} {route}
 	if req.Method != http.MethodPost || len(parts) != 6 || strings.Join(parts[:4], "/") != "v1/internal/flows/pickups" {
 		http.Error(w, `{"message":"no such route"}`, http.StatusNotFound)

@@ -7,12 +7,11 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/court-vision/typestry/go/backend"
 	restate "github.com/restatedev/sdk-go"
 )
 
-// CommandHeader carries the backend's signature on a command (schedule,
-// cancel). Restate's ingress has no authentication of its own, and anything on
+// CommandHeader carries the backend's signature on a command (a pickup's
+// schedule, a lane's start). Restate's ingress has no authentication of its own, and anything on
 // the private network can reach it, so a handler a command starts runs only for
 // one the backend signed: it holds the pipeline token, which the flows service
 // also holds for its step calls. Restate keeps the headers with the
@@ -22,7 +21,7 @@ const CommandHeader = "x-cv-command"
 // SignCommand is the signature the backend sends in CommandHeader: "v1=" and
 // the hex HMAC-SHA256, keyed by the pipeline token, of "{object}/{key}/{handler}"
 // and a newline, then the body exactly as sent. Bound to the key and handler, a
-// signature can't be moved to another pickup or another command.
+// signature can't be moved to another pickup, another object or another command.
 func SignCommand(token, object, key, handler string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(token))
 	mac.Write([]byte(object + "/" + key + "/" + handler + "\n"))
@@ -36,7 +35,7 @@ var errUnsigned = restate.ToTerminalError(errors.New("a command the backend didn
 
 // checkCommand refuses the running command unless the backend signed it. With no
 // token, nothing is accepted.
-func checkCommand(ctx restate.ObjectContext, token, handler string) error {
+func checkCommand(ctx restate.ObjectContext, token, object, handler string) error {
 	req := ctx.Request()
 	got := req.Headers.Get(CommandHeader)
 	if got == "" {
@@ -47,9 +46,9 @@ func checkCommand(ctx restate.ObjectContext, token, handler string) error {
 			}
 		}
 	}
-	want := SignCommand(token, backend.PickupObject, restate.Key(ctx), handler, req.Body)
+	want := SignCommand(token, object, restate.Key(ctx), handler, req.Body)
 	if token == "" || got == "" || !hmac.Equal([]byte(got), []byte(want)) {
-		ctx.Log().Error("command refused: not signed by the backend", "pickup", restate.Key(ctx), "handler", handler)
+		ctx.Log().Error("command refused: not signed by the backend", "object", object, "key", restate.Key(ctx), "handler", handler)
 		return errUnsigned
 	}
 	return nil
