@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -92,13 +93,14 @@ func TestTheNewestAskIsMadeOnceTheCallIsBack(t *testing.T) {
 	var mu sync.Mutex
 	var handed []string
 	p := startPlays(t, d, func(a string) { mu.Lock(); defer mu.Unlock(); handed = append(handed, a) })
+	given := func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(handed) }
 
 	p.Offer(liveAnswer(`["0022600400"]`))
 	soon(t, func() bool { asked, _ := d.seen(); return len(asked) == 1 })
 	p.Offer(liveAnswer(`["0022600400","0022600401"]`))
 	p.Offer(liveAnswer(`["0022600401"]`))
 	close(d.hold)
-	soon(t, func() bool { _, reports := d.seen(); return len(reports) == 2 })
+	soon(t, func() bool { _, reports := d.seen(); return len(reports) == 2 && len(given()) == 2 })
 
 	asked, reports := d.seen()
 	want := `{"game_date":"2026-12-11","games":["0022600400"]} {"game_date":"2026-12-11","games":["0022600401"]}`
@@ -110,10 +112,24 @@ func TestTheNewestAskIsMadeOnceTheCallIsBack(t *testing.T) {
 			t.Errorf("reported %+v", r)
 		}
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(handed) != 2 || handed[0] != d.answer {
-		t.Fatalf("handed on %q", handed)
+	if got := given(); got[0] != d.answer {
+		t.Fatalf("handed on %q", got)
+	}
+}
+
+// The newest answer also says when nothing is due any more: an ask that waits is dropped.
+func TestAnAskIsDroppedWhenNothingIsDueAnyMore(t *testing.T) {
+	d := &dataPlatform{hold: make(chan struct{}), answer: `{"status":"success","message":"","data":{"changes":[],"unread":[]}}`}
+	p := startPlays(t, d, func(string) {})
+	p.Offer(liveAnswer(`["0022600400"]`))
+	soon(t, func() bool { asked, _ := d.seen(); return len(asked) == 1 })
+	p.Offer(liveAnswer(`["0022600400"]`))
+	p.Offer(liveAnswer("null"))
+	close(d.hold)
+	soon(t, func() bool { _, reports := d.seen(); return len(reports) == 1 })
+	time.Sleep(30 * time.Millisecond)
+	if asked, _ := d.seen(); len(asked) != 1 {
+		t.Fatalf("asked %q", asked)
 	}
 }
 

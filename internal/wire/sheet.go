@@ -31,11 +31,11 @@
 //
 // The wire keeps no plays. A subscriber reads the game from the API (GET
 // /v1/games/{date}/{game_id}/plays) once, lays each change over it, and reads it
-// again when a revision was skipped.
+// again when a revision was skipped and each time its stream comes up.
 //
 // Every stream also gets a comment line every 20 s, so idle proxies keep it,
 // and an end after 10 minutes (Railway closes a request at 15), after which the
-// browser reconnects on its own and gets a fresh snapshot. Nothing on the wire
+// browser reconnects on its own; on the sheet it gets a fresh snapshot. Nothing on the wire
 // is private: it is what the API already serves to anyone.
 //
 // The messages are the data-platform's, so their types come from that service's

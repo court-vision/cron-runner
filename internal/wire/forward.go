@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,9 +27,11 @@ const forwardTimeout = 5 * time.Second
 //
 // The sheet is the whole night, so when the wire is slow or down a newer one
 // replaces one not yet sent, and the next run's answer brings the night again.
-// The plays are changes, so they queue in order. Nothing is sent twice: plays
-// lost to a wire that is down leave a gap in the game's revisions, and whoever
-// follows the game reads it again.
+// The plays are changes, so they queue in order, and one that did not get
+// through goes again with the next plays or the next live run (a change already
+// taken is ignored by its revision). The queue is bounded: past it the oldest go,
+// which leaves a gap in the game's revisions, and whoever follows it reads it
+// again. The two are sent beside each other, so slow plays hold up no sheet.
 type Forwarder struct {
 	client *http.Client
 	token  string
@@ -36,16 +40,27 @@ type Forwarder struct {
 	mu      sync.Mutex
 	pending *dataplatform.LiveSheet
 	plays   []dataplatform.PlaysChange
-	wake    chan struct{}
 
 	toSheet, toPlays *route
 }
+
+// maxQueuedPlays bounds the changes that wait for the wire: a few minutes of a
+// full night's.
+const maxQueuedPlays = 200
 
 // route is one of the wire's paths, and how sending to it is going.
 type route struct {
 	url      string
 	name     string
+	wake     chan struct{}
 	failures int // in a row; logged with each failure, and when one ends them
+}
+
+func (r *route) nudge() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
 }
 
 // NewForwarder sends to baseURL's POST /v1/sheet and POST /v1/plays with token.
@@ -55,9 +70,8 @@ func NewForwarder(baseURL, token string, log zerolog.Logger) *Forwarder {
 		client:  &http.Client{Timeout: forwardTimeout},
 		token:   token,
 		log:     log.With().Str("component", "live-wire").Logger(),
-		wake:    make(chan struct{}, 1),
-		toSheet: &route{url: base + "/v1/sheet", name: "sheet"},
-		toPlays: &route{url: base + "/v1/plays", name: "plays"},
+		toSheet: &route{url: base + "/v1/sheet", name: "sheet", wake: make(chan struct{}, 1)},
+		toPlays: &route{url: base + "/v1/plays", name: "plays", wake: make(chan struct{}, 1)},
 	}
 }
 
@@ -70,8 +84,12 @@ func (f *Forwarder) Offer(answer string) {
 	}
 	f.mu.Lock()
 	f.pending = got.Data.Sheet
+	waiting := len(f.plays) > 0
 	f.mu.Unlock()
-	f.nudge()
+	f.toSheet.nudge()
+	if waiting {
+		f.toPlays.nudge()
+	}
 }
 
 // OfferPlays takes a live-plays answer. What it changed goes behind any change
@@ -82,9 +100,9 @@ func (f *Forwarder) OfferPlays(answer string) {
 		return
 	}
 	f.mu.Lock()
-	f.plays = append(f.plays, got.Data.Changes...)
+	f.queue(got.Data.Changes)
 	f.mu.Unlock()
-	f.nudge()
+	f.toPlays.nudge()
 }
 
 func (f *Forwarder) read(answer string, into any) bool {
@@ -95,35 +113,66 @@ func (f *Forwarder) read(answer string, into any) bool {
 	return true
 }
 
-func (f *Forwarder) nudge() {
-	select {
-	case f.wake <- struct{}{}:
-	default:
+// queue puts changes behind those that wait. The caller holds mu.
+func (f *Forwarder) queue(changes []dataplatform.PlaysChange) {
+	f.plays = append(f.plays, changes...)
+	if over := len(f.plays) - maxQueuedPlays; over > 0 {
+		f.plays = slices.Clone(f.plays[over:])
 	}
 }
 
 // Run sends what is offered until ctx ends.
 func (f *Forwarder) Run(ctx context.Context) {
+	var both sync.WaitGroup
+	both.Go(func() { f.on(ctx, f.toSheet, f.sendSheet) })
+	both.Go(func() { f.on(ctx, f.toPlays, f.sendPlays) })
+	both.Wait()
+}
+
+// on calls send each time the route is nudged, until ctx ends.
+func (f *Forwarder) on(ctx context.Context, to *route, send func(context.Context)) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-f.wake:
-		}
-		f.mu.Lock()
-		sheet, plays := f.pending, f.plays
-		f.pending, f.plays = nil, nil
-		f.mu.Unlock()
-		if sheet != nil {
-			f.send(ctx, f.toSheet, sheet)
-		}
-		if len(plays) > 0 {
-			f.send(ctx, f.toPlays, PlaysChanges{Changes: plays})
+		case <-to.wake:
+			send(ctx)
 		}
 	}
 }
 
-func (f *Forwarder) send(ctx context.Context, to *route, what any) {
+func (f *Forwarder) sendSheet(ctx context.Context) {
+	f.mu.Lock()
+	sheet := f.pending
+	f.pending = nil
+	f.mu.Unlock()
+	if sheet != nil {
+		f.send(ctx, f.toSheet, sheet)
+	}
+}
+
+// sendPlays sends what waits, one game's change a request: a game's first
+// change is every play so far, and a full night of those at once is more than
+// the wire takes.
+func (f *Forwarder) sendPlays(ctx context.Context) {
+	f.mu.Lock()
+	changes := f.plays
+	f.plays = nil
+	f.mu.Unlock()
+	for i, change := range changes {
+		err := f.send(ctx, f.toPlays, PlaysChanges{Changes: []dataplatform.PlaysChange{change}})
+		if err != nil && !errors.As(err, new(refused)) { // one the wire looked at and refused would be refused again
+			f.mu.Lock()
+			newer := f.plays
+			f.plays = nil
+			f.queue(append(changes[i:len(changes):len(changes)], newer...))
+			f.mu.Unlock()
+			return
+		}
+	}
+}
+
+func (f *Forwarder) send(ctx context.Context, to *route, what any) error {
 	body, _ := json.Marshal(what)
 	start := time.Now()
 	err := f.post(ctx, to.url, body)
@@ -136,7 +185,7 @@ func (f *Forwarder) send(ctx context.Context, to *route, what any) {
 			Int("failures", to.failures).
 			Dur("duration", took).
 			Msg("live_wire_forward_failed")
-		return
+		return err
 	}
 	if to.failures > 0 {
 		f.log.Info().
@@ -152,7 +201,11 @@ func (f *Forwarder) send(ctx context.Context, to *route, what any) {
 		Int("bytes", len(body)).
 		Dur("duration", took).
 		Msg("live_wire_forwarded")
+	return nil
 }
+
+// refused is the wire's no to what was sent, as opposed to a wire that is down.
+type refused struct{ error }
 
 func (f *Forwarder) post(ctx context.Context, url string, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -167,8 +220,12 @@ func (f *Forwarder) post(ctx context.Context, url string, body []byte) error {
 	}
 	defer resp.Body.Close()
 	said, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("wire answered %d: %s", resp.StatusCode, strings.TrimSpace(string(said)))
+	if resp.StatusCode == http.StatusOK {
+		return nil
 	}
-	return nil
+	err = fmt.Errorf("wire answered %d: %s", resp.StatusCode, strings.TrimSpace(string(said)))
+	if resp.StatusCode < 500 {
+		return refused{err}
+	}
+	return err
 }

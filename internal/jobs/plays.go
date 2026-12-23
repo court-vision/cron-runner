@@ -49,14 +49,18 @@ func NewPlaysReader(client *pipeline.Client, rep *reporter.Reporter, changed fun
 // returns at once: the live-stats run waits for it. One goroutine offers.
 func (p *PlaysReader) Offer(answer string) {
 	var got dataplatform.LiveStatsResponse
-	if json.Unmarshal([]byte(answer), &got) != nil || got.Data.Sheet == nil || len(got.Data.PlaysDue) == 0 {
+	if json.Unmarshal([]byte(answer), &got) != nil {
+		return
+	}
+	select {
+	case <-p.next: // an older ask nobody has made yet: this answer knows better, also when nothing is due
+	default:
+	}
+	// Games are only ever named with the sheet they were read from, which has the night's date.
+	if got.Data.Sheet == nil || len(got.Data.PlaysDue) == 0 {
 		return
 	}
 	ask, _ := json.Marshal(dataplatform.LivePlaysRequest{GameDate: got.Data.Sheet.GameDate, Games: got.Data.PlaysDue})
-	select {
-	case <-p.next: // an older ask nobody has made yet
-	default:
-	}
 	p.next <- ask
 }
 

@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -175,46 +177,111 @@ func TestPlaysReachAnOpenStreamAndOnlyTheClockSendsThem(t *testing.T) {
 	}
 }
 
-// Sheets replace each other while the wire is slow; plays queue, in order.
-func TestPlaysWaitingForTheWireAreAllSentInOrder(t *testing.T) {
-	var mu sync.Mutex
-	got := map[string][]string{}
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		first := len(got) == 0
-		got[r.URL.Path] = append(got[r.URL.Path], string(b))
-		mu.Unlock()
-		if first {
-			<-release
-		}
-		w.Write([]byte(`{}`))
-	}))
-	defer srv.Close()
-	f := NewForwarder(srv.URL, token, zerolog.New(io.Discard))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go f.Run(ctx)
+// playsWire stands in for the wire: it notes the revisions sent, holds the
+// first plays until release is closed, and answers the plays with status.
+type playsWire struct {
+	mu      sync.Mutex
+	sheets  []string
+	revs    []int
+	status  int
+	release chan struct{}
+}
 
-	f.Offer(answer(on("2026-12-11")))
-	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(got["/v1/sheet"]) == 1 })
+func (p *playsWire) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b, _ := io.ReadAll(r.Body)
+	p.mu.Lock()
+	if r.URL.Path == "/v1/sheet" {
+		p.sheets = append(p.sheets, string(b))
+		p.mu.Unlock()
+		return
+	}
+	changes, err := ParsePlays(b)
+	if err != nil || len(changes) != 1 {
+		p.mu.Unlock()
+		http.Error(w, "one change a request", http.StatusTeapot)
+		return
+	}
+	p.revs = append(p.revs, changes[0].Rev)
+	first, status := len(p.revs) == 1, p.status
+	p.mu.Unlock()
+	if first && p.release != nil {
+		<-p.release
+	}
+	w.WriteHeader(status)
+}
+
+func (p *playsWire) answers(status int) { p.mu.Lock(); defer p.mu.Unlock(); p.status = status }
+
+func (p *playsWire) sent() (sheets []string, revs []int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.sheets), slices.Clone(p.revs)
+}
+
+func startForwarder(t *testing.T, wire http.Handler, log io.Writer) *Forwarder {
+	t.Helper()
+	srv := httptest.NewServer(wire)
+	t.Cleanup(srv.Close)
+	f := NewForwarder(srv.URL, token, zerolog.New(log))
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go f.Run(ctx)
+	return f
+}
+
+// Plays queue in order, a game's change at a time, and slow ones hold up no sheet.
+func TestPlaysWaitInOrderAndHoldUpNoSheet(t *testing.T) {
+	wire := &playsWire{status: 200, release: make(chan struct{})}
+	f := startForwarder(t, wire, io.Discard)
+
 	f.OfferPlays(playsAnswer(changeOf("0022600400", "5")))
-	f.Offer(answer(on("2026-12-12")))
+	waitFor(t, func() bool { _, revs := wire.sent(); return len(revs) == 1 })
+	for _, day := range []string{"2026-12-11", "2026-12-12"} {
+		f.Offer(answer(on(day)))
+		waitFor(t, func() bool { sheets, _ := wire.sent(); return slices.Contains(sheets, on(day)) })
+	}
 	f.OfferPlays(playsAnswer()) // nothing changed: nothing to send
 	f.OfferPlays(playsAnswer(changeOf("0022600401", "2"), changeOf("0022600400", "6")))
-	f.Offer(answer(on("2026-12-13")))
-	close(release)
-	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(got["/v1/plays"]) == 1 })
+	f.OfferPlays(playsAnswer(changeOf("0022600400", "7")))
+	close(wire.release)
+	waitFor(t, func() bool { _, revs := wire.sent(); return slices.Equal(revs, []int{5, 2, 6, 7}) })
+}
+
+// A change the wire did not get, a game's last one say, goes again with the
+// next live run's sheet, ahead of what came after it. One it refuses does not:
+// it would be refused again, and hold up the rest.
+func TestPlaysThatDidNotGetThroughGoAgain(t *testing.T) {
+	wire := &playsWire{status: 503}
+	f := startForwarder(t, wire, io.Discard)
+
+	f.OfferPlays(playsAnswer(changeOf("0022600400", "8"), changeOf("0022600400", "9")))
+	waitFor(t, func() bool {
+		_, revs := wire.sent()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(revs) == 1 && len(f.plays) == 2 // tried once, and both wait again
+	})
+	wire.answers(200)
+	f.Offer(answer(on("2026-12-11")))
+	waitFor(t, func() bool { _, revs := wire.sent(); return slices.Equal(revs, []int{8, 8, 9}) })
+
+	wire.answers(400)
+	f.OfferPlays(playsAnswer(changeOf("0022600400", "10"), changeOf("0022600400", "11")))
+	waitFor(t, func() bool { _, revs := wire.sent(); return slices.Equal(revs, []int{8, 8, 9, 10, 11}) })
+	f.Offer(answer(on("2026-12-12")))
 	time.Sleep(30 * time.Millisecond)
-	mu.Lock()
-	defer mu.Unlock()
-	if len(got["/v1/sheet"]) != 2 || got["/v1/sheet"][1] != on("2026-12-13") || len(got["/v1/plays"]) != 1 {
-		t.Fatalf("sent %q", got)
+	if _, revs := wire.sent(); len(revs) != 5 {
+		t.Fatalf("a refused change went again: %v", revs)
 	}
-	changes, err := ParsePlays([]byte(got["/v1/plays"][0]))
-	if err != nil || len(changes) != 3 || changes[0].Rev != 5 || changes[1].Rev != 2 || changes[2].Rev != 6 {
-		t.Fatalf("plays sent %+v, %v", changes, err)
+}
+
+func TestTheQueueOfPlaysIsBounded(t *testing.T) {
+	f := NewForwarder("http://wire", token, zerolog.New(io.Discard)) // not running: nothing leaves the queue
+	for i := range maxQueuedPlays + 3 {
+		f.OfferPlays(playsAnswer(changeOf("0022600400", strconv.Itoa(i+1))))
+	}
+	if len(f.plays) != maxQueuedPlays || f.plays[0].Rev != 4 {
+		t.Fatalf("%d wait, the oldest at %d", len(f.plays), f.plays[0].Rev)
 	}
 }
 
