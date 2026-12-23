@@ -60,7 +60,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Say which messages each program here uses
-        uses: court-vision/typestry/uses@c29e69b903bec3814b0284cab2bd31bd2b9eae83
+        uses: court-vision/typestry/uses@3c8577fb8677cdf47c2d91f06f528e8372203232
         with:
           reader: gofer
 
@@ -74,7 +74,7 @@ jobs:
 
     steps:
       - name: Tell the type registry
-        uses: court-vision/typestry/tell@c29e69b903bec3814b0284cab2bd31bd2b9eae83
+        uses: court-vision/typestry/tell@3c8577fb8677cdf47c2d91f06f528e8372203232
         with:
           reader: gofer
           key: ${{ secrets.TYPESTRY_DEPLOY_KEY }}
