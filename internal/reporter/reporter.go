@@ -56,8 +56,8 @@ type Reporter struct {
 	log        zerolog.Logger
 
 	// The heartbeat (SetHeartbeat): an outside monitor's URL, pinged after a
-	// clock run's success report reaches the data-platform, at most once a
-	// heartbeatEvery. The URL is the monitor's credential, so only its host is
+	// clock run's success report reaches the data-platform, or a beat the flows
+	// took (Beat), at most once a heartbeatEvery. The URL is the monitor's credential, so only its host is
 	// ever logged.
 	heartbeatURL   string
 	heartbeatHost  string
@@ -243,6 +243,10 @@ func (r *Reporter) post(body []byte) (int, error) {
 	_, _ = io.Copy(io.Discard, resp.Body) // drain so the connection is reusable
 	return resp.StatusCode, nil
 }
+
+// Beat says that a clock ran whose work isn't reported here: it was handed to the
+// durable flows, which report it. It never blocks the caller.
+func (r *Reporter) Beat() { go r.beat() }
 
 // beat pings the heartbeat URL unless it was pinged within heartbeatEvery. A
 // failed ping is logged and forgotten: the monitor's silence is the alert.

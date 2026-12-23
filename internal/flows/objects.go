@@ -28,6 +28,7 @@ type Services struct {
 	Backend      *Backend
 	DataPlatform *DataPlatform // nil: no game nights
 	Features     *Features     // nil: no game nights
+	Sources      bool          // SOURCES_IN_FLOWS: the outside sources and what follows from them, with the game nights
 }
 
 // Connect makes the clients for the addresses cfg has. With the data platform's,
@@ -37,7 +38,7 @@ func Connect(cfg Config, log zerolog.Logger) Services {
 	if cfg.DataPlatformURL != "" {
 		reports = reporter.New(strings.TrimRight(cfg.DataPlatformURL, "/"), cfg.Token, log)
 	}
-	s := Services{Backend: NewBackend(cfg.BackendURL, cfg.Token, reports)}
+	s := Services{Backend: NewBackend(cfg.BackendURL, cfg.Token, reports), Sources: cfg.Sources}
 	if cfg.GameNights() {
 		s.DataPlatform = NewDataPlatform(cfg.DataPlatformURL, cfg.Token, reports)
 		s.Features = NewFeatures(cfg.FeaturesURL, cfg.FeaturesToken, reports)
@@ -45,22 +46,37 @@ func Connect(cfg Config, log zerolog.Logger) Services {
 	return s
 }
 
-func (s Services) gameNights() bool { return s.DataPlatform != nil && s.Features != nil }
+// serving is what the objects may send to each other. The sources need the game nights'
+// objects: what one finds has the engine price again and times the calendar.
+func (s Services) serving() Serving {
+	nights := s.DataPlatform != nil && s.Features != nil
+	return Serving{GameNights: nights, Sources: nights && s.Sources}
+}
 
 // Objects are the definitions this service serves, over those services' steps.
 func (s Services) Objects() []restate.ServiceDefinition {
+	serving := s.serving()
 	objects := []restate.ServiceDefinition{
 		Pickup{Backend: s.Backend}.Definition(),
 		Lane{Backend: s.Backend}.Definition(),
 		Ask{Backend: s.Backend}.Definition(),
-		Timers{Backend: s.Backend, DataPlatform: s.DataPlatform}.Definition(),
+		Account{Backend: s.Backend, Serving: serving}.Definition(),
+		Timers{Backend: s.Backend, DataPlatform: s.DataPlatform, Serving: serving}.Definition(),
 	}
-	if s.gameNights() {
+	if serving.GameNights {
 		objects = append(objects,
-			Night{DataPlatform: s.DataPlatform}.Definition(),
-			Morning{DataPlatform: s.DataPlatform}.Definition(),
-			Calendar{DataPlatform: s.DataPlatform, Backend: s.Backend}.Definition(),
+			Night{DataPlatform: s.DataPlatform, Serving: serving}.Definition(),
+			Morning{DataPlatform: s.DataPlatform, Serving: serving}.Definition(),
+			Calendar{DataPlatform: s.DataPlatform, Backend: s.Backend, Serving: serving}.Definition(),
 			Engine{Features: s.Features, DataPlatform: s.DataPlatform}.Definition(),
+		)
+	}
+	if serving.Sources {
+		objects = append(objects,
+			Source{DataPlatform: s.DataPlatform, Serving: serving}.Definition(),
+			NewsReader{DataPlatform: s.DataPlatform, Serving: serving}.Definition(),
+			LateScratch{Backend: s.Backend}.Definition(),
+			Team{Backend: s.Backend}.Definition(),
 		)
 	}
 	return objects
@@ -69,23 +85,31 @@ func (s Services) Objects() []restate.ServiceDefinition {
 // Handlers is each object's handlers, which registration checks Restate lists.
 func (s Services) Handlers() map[string][]string {
 	handlers := map[string][]string{
-		backend.PickupObject: PickupHandlers,
-		backend.LaneObject:   LaneHandlers,
-		backend.AskObject:    AskHandlers,
-		TimersObject:         TimersHandlers,
+		backend.PickupObject:  PickupHandlers,
+		backend.LaneObject:    LaneHandlers,
+		backend.AskObject:     AskHandlers,
+		backend.AccountObject: AccountHandlers,
+		TimersObject:          TimersHandlers,
 	}
-	if s.gameNights() {
+	serving := s.serving()
+	if serving.GameNights {
 		handlers[dataplatform.NightObject] = NightHandlers
 		handlers[MorningObject] = MorningHandlers
-		handlers[CalendarObject] = CalendarHandlers
+		handlers[backend.CalendarObject] = CalendarHandlers
 		handlers[dataplatform.EngineObject] = EngineHandlers
+	}
+	if serving.Sources {
+		handlers[dataplatform.SourceObject] = SourceHandlers
+		handlers[NewsReaderObject] = NewsReaderHandlers
+		handlers[LateScratchObject] = LateScratchHandlers
+		handlers[backend.TeamObject] = TeamHandlers
 	}
 	return handlers
 }
 
 // TimerLists are the keys of Timers whose lists this service sets its timers from.
 func (s Services) TimerLists() []string {
-	if s.gameNights() {
+	if s.serving().GameNights {
 		return []string{rowsKey, gameNightsKey}
 	}
 	return []string{rowsKey}

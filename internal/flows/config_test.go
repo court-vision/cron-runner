@@ -86,6 +86,9 @@ func TestConfigGameNights(t *testing.T) {
 		cfg.FeaturesToken != "f" {
 		t.Fatalf("with both: %+v, %v", cfg, err)
 	}
+	if cfg.Sources {
+		t.Fatal("the sources are here without being asked for")
+	}
 	for _, name := range []string{"DATA_PLATFORM_URL", "FEATURES_SERVER_ENDPOINT"} {
 		was := base[name]
 		base[name] = "features:8080"
@@ -93,5 +96,26 @@ func TestConfigGameNights(t *testing.T) {
 			t.Fatalf("%s without a scheme accepted", name)
 		}
 		base[name] = was
+	}
+}
+
+// The sources come with the game nights or not at all: a service that starts without
+// what they need would leave them to nobody once the clock has let go of them.
+func TestConfigSources(t *testing.T) {
+	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off",
+		"SOURCES_IN_FLOWS": "true"}
+	if _, err := LoadConfig(env(base)); err == nil {
+		t.Fatal("accepted without the game nights")
+	}
+	base["DATA_PLATFORM_URL"], base["FEATURES_SERVER_ENDPOINT"] = "http://data-platform:8001", "http://features:8080"
+	for raw, want := range map[string]bool{"true": true, "1": true, "false": false, "": false} {
+		base["SOURCES_IN_FLOWS"] = raw
+		if cfg, err := LoadConfig(env(base)); err != nil || cfg.Sources != want {
+			t.Fatalf("%q: %v, %v", raw, cfg.Sources, err)
+		}
+	}
+	base["SOURCES_IN_FLOWS"] = "yes please"
+	if _, err := LoadConfig(env(base)); err == nil {
+		t.Fatal("neither true nor false accepted")
 	}
 }

@@ -2,23 +2,27 @@ package flows
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/court-vision/typestry/go/dataplatform"
 	restate "github.com/restatedev/sdk-go"
 )
 
-// looker is what Night, Morning and Calendar share: an object whose timer has the
-// data platform look at what is due now, one thing a look. The answer says when
-// the object looks next (now, while there is more, so each thing done is a step of
-// its own), whether what the pricing engine reads has moved, and the times it sets
-// for other objects. The object works none of that out: the data platform does,
-// from its own tables.
+// looker is what Night, Morning, Calendar, Source and NewsReader share: an object whose
+// timer has the data platform look at what is due now, one thing a look. The answer
+// says when the object looks next (now, while there is more, so each thing done is a
+// step of its own) and what follows from it for the other objects (Serving.follow).
+// The object works none of that out: the data platform does, from its own tables.
 type looker struct {
-	timer timer
-	call  func(ctx context.Context, key string, look dataplatform.Look) (dataplatform.LookAnswer, error)
+	timer   timer
+	call    func(ctx context.Context, key string, look dataplatform.Look) (dataplatform.LookAnswer, error)
+	serving Serving
+	// marks: the object keeps the mark each answer gives it, for the next look. A source's
+	// says how far it has passed on what it stored.
+	marks bool
 }
+
+const markKey = "mark" // the data platform's own words, kept unread
 
 // lookHandlers are the handlers each of them has.
 var lookHandlers = []string{fireHandler, timeHandler}
@@ -30,11 +34,10 @@ func lookOptions(limit time.Duration) []restate.HandlerOption {
 	return []restate.HandlerOption{restate.WithIngressPrivate(true), restate.WithInactivityTimeout(limit + time.Minute)}
 }
 
-// look does one look and what follows from it for the other objects: the engine
-// is poked, and each time the answer sets is sent on. The caller times the
-// object's own next look after that.
-func (l looker) look(ctx restate.ObjectContext, night *dataplatform.NightMemory) (dataplatform.LookAnswer, error) {
-	key, ask := restate.Key(ctx), dataplatform.Look{Night: night}
+// look does one look, with ask what the object keeps for it, and has what follows from
+// it done. The caller times the object's own next look after that.
+func (l looker) look(ctx restate.ObjectContext, ask dataplatform.Look) (dataplatform.LookAnswer, error) {
+	key := restate.Key(ctx)
 	due, err := restate.Get[string](ctx, dueKey) // still what the timer that just fired was set for
 	if err != nil {
 		return dataplatform.LookAnswer{}, err
@@ -51,33 +54,37 @@ func (l looker) look(ctx restate.ObjectContext, night *dataplatform.NightMemory)
 		next = answer.DueAt.UTC().Format(time.RFC3339)
 	}
 	ctx.Log().Info("looked", "object", l.timer.object, "key", key, "did", answer.Did, "next", next, "reprice", answer.Reprice)
-	if answer.Reprice {
-		poke(ctx, l.timer.object+" "+key+": "+answer.Did)
-	}
-	sendTimes(ctx, answer.Timed)
+	l.serving.follow(ctx, l.timer.object, answer)
 	return answer, nil
 }
 
-// fire is the whole of an object that keeps nothing between looks but its timer
-// (a morning, a job of the calendar).
+// fire is the whole of an object that keeps nothing between looks but its timer and
+// its mark (a morning, a job of the calendar, a source).
 func (l looker) fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, error) {
-	if mine, err := l.timer.took(ctx); err != nil || !mine {
-		return restate.Void{}, err
-	}
-	answer, err := l.look(ctx, nil)
-	return restate.Void{}, l.timer.next(ctx, answer.DueAt, err)
+	_, err := l.run(ctx)
+	return restate.Void{}, err
 }
 
-// gameNightObjects are the objects the data platform may give a time.
-var gameNightObjects = []dataplatform.TimedObject{dataplatform.TimedObjectNight, dataplatform.TimedObjectMorning, dataplatform.TimedObjectCalendar}
-
-// sendTimes sends each object named its time.
-func sendTimes(ctx restate.ObjectContext, timed []dataplatform.Timer) {
-	for _, due := range timed {
-		if !slices.Contains(gameNightObjects, due.Object) {
-			ctx.Log().Error("the data platform set a time for an object this build doesn't have", "object", due.Object, "key", due.Key)
-			continue
-		}
-		sendTime(ctx, string(due.Object), due.Key, due.DueAt)
+// run is fire, and says whether it looked and was answered.
+func (l looker) run(ctx restate.ObjectContext) (answered bool, err error) {
+	if mine, err := l.timer.took(ctx); err != nil || !mine {
+		return false, err
 	}
+	var mark *string
+	if l.marks {
+		if mark, err = restate.Get[*string](ctx, markKey); err != nil {
+			return false, err
+		}
+	}
+	answer, unanswered := l.look(ctx, dataplatform.Look{Mark: mark})
+	if err := l.timer.next(ctx, answer.DueAt, unanswered); err != nil || unanswered != nil {
+		return false, err // one that wasn't answered is timed again, with the mark as it was
+	}
+	if answer.Mark != nil {
+		mark = answer.Mark
+	}
+	if l.marks && mark != nil { // also when it stands: nothing left to time cleared the object
+		restate.Set(ctx, markKey, *mark)
+	}
+	return true, nil
 }

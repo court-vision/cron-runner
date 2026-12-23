@@ -27,7 +27,7 @@ type fakeBackend struct {
 	release chan struct{}       // lets it go on to its next step
 
 	said map[string][]any // per path: what each call in turn is answered (the last one from then on): a
-	// message, a bare answer, one cut off or held, or an HTTP code that refuses the call
+	// message, a bare answer, one cut off or late, or an HTTP code that refuses the call
 	asked map[string][]string // per path: the bodies it was sent
 }
 
@@ -37,8 +37,11 @@ type bare string
 // cutOff is an answer whose body breaks off after this.
 type cutOff string
 
-// held is a refusal that waits until the test closes it.
-type held chan struct{}
+// after is any other answer, given once the test closes until.
+type after struct {
+	until chan struct{}
+	said  any
+}
 
 // answers scripts a route: what each call to path is answered, in turn, the last
 // one from then on. An int refuses the call with that HTTP code.
@@ -68,28 +71,28 @@ func (f *fakeBackend) say(w http.ResponseWriter, path string, body io.Reader) bo
 	if len(said) > 1 {
 		f.said[path] = said[1:]
 	}
-	if code, refused := said[0].(int); refused {
+	answer := said[0]
+	if late, ok := answer.(after); ok {
+		f.mu.Unlock()
+		<-late.until
+		f.mu.Lock()
+		answer = late.said
+	}
+	if code, refused := answer.(int); refused {
 		http.Error(w, `{"message":"refused"}`, code)
 		return true
 	}
-	if until, ok := said[0].(held); ok {
-		f.mu.Unlock()
-		<-until
-		f.mu.Lock()
-		http.Error(w, `{"message":"refused"}`, http.StatusServiceUnavailable)
-		return true
-	}
 	w.Header().Set("Content-Type", "application/json")
-	if text, ok := said[0].(cutOff); ok {
+	if text, ok := answer.(cutOff); ok {
 		w.Header().Set("Content-Length", strconv.Itoa(len(text)+1))
 		_, _ = io.WriteString(w, string(text))
 		return true
 	}
-	if text, ok := said[0].(bare); ok {
+	if text, ok := answer.(bare); ok {
 		_, _ = io.WriteString(w, string(text))
 		return true
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "message": "", "data": said[0]})
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "message": "", "data": answer})
 	return true
 }
 

@@ -62,7 +62,7 @@ func main() {
 	var api *pipeline.Client
 	if cfg.APIURL != "" {
 		api = client.WithTarget(cfg.APIURL, cfg.PipelineAuth)
-	} else {
+	} else if !cfg.SourcesInFlows { // the flows call it themselves
 		log.Warn().Str("event", "api_jobs_off").Msg("BACKEND_INTERNAL_URL is not set: the backend's jobs (dime-checkins, question-retention, dime-events, late-scratch) are not registered")
 	}
 	// The live wire: each live-stats answer's sheet goes on to it, and so do the
@@ -81,7 +81,7 @@ func main() {
 	// that job's beat.
 	plays := jobs.NewPlaysReader(client, rep, playsToWire, log)
 	go plays.Run(liveCtx)
-	targets := jobs.Targets{Features: features, API: api}
+	targets := jobs.Targets{Features: features, API: api, Sources: cfg.SourcesInFlows}
 	// The durable flows: with Restate's address the game nights are theirs. The clock
 	// tells them where the night stands (off the job's path too) and what else the
 	// pricing engine reads has changed; without it the clock runs that work itself.
@@ -97,6 +97,10 @@ func main() {
 		log.Info().Str("event", "game_nights_here").
 			Msg("RESTATE_INGRESS_URL is not set: this clock runs the game nights' jobs itself")
 	}
+	if cfg.SourcesInFlows {
+		log.Info().Str("event", "sources_in_flows").
+			Msg("the outside sources are the flows' too: this clock runs live-stats and sends a beat for each source")
+	}
 	targets.Live = func(answer string) {
 		sheetToWire(answer)
 		plays.Offer(answer)
@@ -111,11 +115,17 @@ func main() {
 	srv := server.New(cfg.HTTPPort, sched, log)
 
 	// The events listener: writes to our own tables start the jobs that take
-	// them (JobDef.On). Off without DATABASE_URL: those jobs keep their clocks.
+	// them (JobDef.On). Off when none does (the flows have their work), and
+	// without DATABASE_URL, when those jobs keep their clocks.
 	listenCtx, stopListening := context.WithCancel(context.Background())
 	defer stopListening()
 	listenerDone := make(chan struct{})
-	if cfg.DatabaseURL != "" {
+	switch {
+	case len(sched.EventJobs()) == 0:
+		close(listenerDone)
+		srv.SetEvents(func() any { return map[string]any{"connected": false, "off": "no job takes events"} })
+		log.Info().Str("event", "events_off").Msg("no job here takes events: the listener is off")
+	case cfg.DatabaseURL != "":
 		store, err := events.NewPGStore(listenCtx, cfg.DatabaseURL)
 		if err != nil {
 			log.Fatal().Err(err).Msg("events store")
@@ -129,7 +139,7 @@ func main() {
 			defer close(listenerDone)
 			listener.Run(listenCtx)
 		}()
-	} else {
+	default:
 		close(listenerDone)
 		// A job with a clock runs on it alone; one with no clock (dime-checkins) does not run at all.
 		var idle []string

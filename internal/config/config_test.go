@@ -45,3 +45,28 @@ func TestLoadRestateIngressURL(t *testing.T) {
 		}
 	}
 }
+
+// SOURCES_IN_FLOWS leaves the clock its beats alone, which need Restate to go to.
+func TestLoadSourcesInFlows(t *testing.T) {
+	t.Setenv("DATA_PLATFORM_URL", "http://data.test")
+	t.Setenv("PIPELINE_API_TOKEN", "test-token")
+	const restate = "http://restate.railway.internal:8080"
+	for _, c := range []struct {
+		raw, ingress string
+		on, ok       bool
+	}{
+		{"", "", false, true},
+		{"", restate, false, true},
+		{"false", "", false, true},
+		{"true", restate, true, true},
+		{"true", "", false, false},
+		{"on", restate, false, false},
+	} {
+		t.Setenv("SOURCES_IN_FLOWS", c.raw)
+		t.Setenv("RESTATE_INGRESS_URL", c.ingress)
+		cfg, err := Load()
+		if (err == nil) != c.ok || (err == nil && cfg.SourcesInFlows != c.on) {
+			t.Errorf("%q with Restate at %q: %+v, %v", c.raw, c.ingress, cfg, err)
+		}
+	}
+}

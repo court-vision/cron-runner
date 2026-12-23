@@ -92,7 +92,7 @@ func main() {
 
 	go func() {
 		log.Info().Str("port", cfg.Port).Str("backend", cfg.BackendURL).
-			Bool("game_nights", cfg.GameNights()).Str("self", cfg.SelfURL).Msg("flows starting")
+			Bool("game_nights", cfg.GameNights()).Bool("sources", cfg.Sources).Str("self", cfg.SelfURL).Msg("flows starting")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal().Err(err).Msg("flows server")
 		}

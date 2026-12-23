@@ -183,6 +183,15 @@ func TestHeartbeat(t *testing.T) {
 	if got := beats.Load(); got != 2 {
 		t.Fatalf("beats once the minute passed = %d, want 2", got)
 	}
+
+	r.Beat() // a beat the flows took: a clock ran, and its work is reported there
+	for range 200 {
+		if beats.Load() == 3 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("beats after Beat = %d, want 3", beats.Load())
 }
 
 // TestHeartbeatNeedsHTTPS: the URL is the monitor's credential, so anything but

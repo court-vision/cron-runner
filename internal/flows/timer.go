@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/court-vision/typestry/go/backend"
 	restate "github.com/restatedev/sdk-go"
 )
 
@@ -198,6 +199,25 @@ func (t timer) hold(ctx restate.ObjectContext, dueAt time.Time) (time.Time, erro
 	}
 	restate.Clear(ctx, stoppedKey)
 	return dueAt, t.arm(ctx, &dueAt)
+}
+
+// now has the object look at once, and says when that is.
+func (t timer) now(ctx restate.ObjectContext) (time.Time, error) {
+	at, err := restate.Run(ctx, func(restate.RunContext) (time.Time, error) { return time.Now(), nil }, restate.WithName("at"))
+	if err != nil {
+		return at, err
+	}
+	return t.hold(ctx, at)
+}
+
+// told is a word from the backend that something has changed: the object looks at once.
+func (t timer) told(ctx restate.ObjectContext, why backend.Look) (backend.Told, error) {
+	due, err := t.now(ctx)
+	if err != nil {
+		return backend.Told{}, err
+	}
+	ctx.Log().Info("asked to look", "object", t.object, "key", restate.Key(ctx), "why", why.Why)
+	return backend.Told{DueAt: &due}, nil
 }
 
 // Drop lets go of the timer: the row it was for has ended.
