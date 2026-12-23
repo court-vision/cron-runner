@@ -60,7 +60,21 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Say which messages each program here uses
-        uses: court-vision/typestry/uses@6c388b96679b12578e0b1ec7bc55d861b261f20a
+        uses: court-vision/typestry/uses@3c8577fb8677cdf47c2d91f06f528e8372203232
+        with:
+          reader: gofer
+
+  # The registry's key is in a job of its own: whatever the other one installed could take it from there.
+  # So this one checks nothing out and installs nothing, and is handed what it sends (typestry refuses
+  # the key beside a checkout).
+  registry:
+    needs: messages
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Tell the type registry
+        uses: court-vision/typestry/tell@3c8577fb8677cdf47c2d91f06f528e8372203232
         with:
           reader: gofer
           key: ${{ secrets.TYPESTRY_DEPLOY_KEY }}
