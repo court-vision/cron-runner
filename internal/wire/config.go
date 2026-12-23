@@ -22,7 +22,8 @@ type Config struct {
 	// (LIVE_WIRE_MAX_PER_ADDR: one per open tab, so a household's few).
 	MaxStreams int
 	MaxPerAddr int
-	// Buffer is how many events a stream may fall behind before it is cut.
+	// Buffer is how many events a stream may fall behind before it is cut. One
+	// beat of a full night is about 20: a change a game, the lines, the finals.
 	Buffer int
 	// Heartbeat is how often an idle stream gets a comment line, so no proxy
 	// on the way closes it; Life is how long a stream runs before the wire ends
@@ -73,7 +74,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		Origins:    origins,
 		MaxStreams: num("LIVE_WIRE_MAX_STREAMS", 2000),
 		MaxPerAddr: num("LIVE_WIRE_MAX_PER_ADDR", 8),
-		Buffer:     num("LIVE_WIRE_BUFFER", 16),
+		Buffer:     num("LIVE_WIRE_BUFFER", 64),
 		Heartbeat:  dur("LIVE_WIRE_HEARTBEAT", 20*time.Second),
 		Life:       dur("LIVE_WIRE_STREAM_LIFE", 10*time.Minute),
 		LogLevel:   get("LOG_LEVEL", "info"),

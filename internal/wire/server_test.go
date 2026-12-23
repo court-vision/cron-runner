@@ -73,9 +73,15 @@ type reader struct {
 
 func (w *wireTest) open(t *testing.T, origin string) (*http.Response, *reader) {
 	t.Helper()
+	return w.openOn(t, "", origin)
+}
+
+// openOn opens a stream with a query ("?topics=...").
+func (w *wireTest) openOn(t *testing.T, query, origin string) (*http.Response, *reader) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, w.srv.URL+"/v1/live/stream", nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, w.srv.URL+"/v1/live/stream"+query, nil)
 	if origin != "" {
 		req.Header.Set("Origin", origin)
 	}

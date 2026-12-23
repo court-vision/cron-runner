@@ -64,19 +64,26 @@ func main() {
 	} else {
 		log.Warn().Str("event", "api_jobs_off").Msg("BACKEND_INTERNAL_URL is not set: the backend's jobs (dime-checkins, question-retention, dime-events, late-scratch) are not registered")
 	}
-	// The live wire: each live-stats answer's sheet goes on to it, off the
-	// job's path (the forwarder sends; the job only hands it over).
-	wireCtx, stopWire := context.WithCancel(context.Background())
-	defer stopWire()
-	var toWire func(string)
+	// The live wire: each live-stats answer's sheet goes on to it, and so do the
+	// plays, off the jobs' path (the forwarder sends; a job only hands over).
+	liveCtx, stopLive := context.WithCancel(context.Background())
+	defer stopLive()
+	sheetToWire, playsToWire := func(string) {}, func(string) {}
 	if cfg.LiveWireURL != "" && cfg.LiveWireToken != "" {
 		fwd := wire.NewForwarder(cfg.LiveWireURL, cfg.LiveWireToken, log)
-		go fwd.Run(wireCtx)
-		toWire = fwd.Offer
+		go fwd.Run(liveCtx)
+		sheetToWire, playsToWire = fwd.Offer, fwd.OfferPlays
 	} else {
-		log.Warn().Str("event", "live_wire_off").Msg("LIVE_WIRE_URL and LIVE_WIRE_TOKEN are not both set: live sheets are not sent to the live wire")
+		log.Warn().Str("event", "live_wire_off").Msg("LIVE_WIRE_URL and LIVE_WIRE_TOKEN are not both set: live sheets and plays are not sent to the live wire")
 	}
-	targets := jobs.Targets{Features: features, API: api, Wire: toWire}
+	// The plays of the games each live-stats answer says are due, read beside
+	// that job's beat.
+	plays := jobs.NewPlaysReader(client, rep, playsToWire, log)
+	go plays.Run(liveCtx)
+	targets := jobs.Targets{Features: features, API: api, Live: func(answer string) {
+		sheetToWire(answer)
+		plays.Offer(answer)
+	}}
 	for _, def := range jobs.RegisterAll(client, targets, rep, log) {
 		if err := sched.Register(def); err != nil {
 			log.Fatal().Err(err).Str("job", def.Name).Msg("failed to register job")

@@ -14,8 +14,9 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// maxSheet bounds a sheet's body. A full night is about 30-40 KB.
-const maxSheet = 4 << 20
+// maxBody bounds what the clock sends. A full night's sheet is about 30-40 KB;
+// a whole game's plays, sent when its first read comes late, about 150 KB.
+const maxBody = 4 << 20
 
 // writeWait bounds one write to a browser; a stream that can't take a frame in
 // that long is ended.
@@ -23,8 +24,10 @@ const writeWait = 30 * time.Second
 
 // Server is the wire's HTTP face.
 //
-//	GET  /v1/live/stream  a browser's stream (public, read only)
+//	GET  /v1/live/stream  a browser's stream (public, read only), on the
+//	                      ?topics= it asks for (Topics)
 //	POST /v1/sheet        a live run's sheet, from the clock (Bearer token)
+//	POST /v1/plays        what a read of the plays changed, from the clock too
 //	GET  /health          up
 //	GET  /status          the hub: streams, sheets taken, the held sheet
 type Server struct {
@@ -82,6 +85,7 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/live/stream", s.stream)
 	mux.HandleFunc("POST /v1/sheet", s.sheet)
+	mux.HandleFunc("POST /v1/plays", s.plays)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -120,7 +124,12 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
 	}
-	st, first, err := s.hub.join(clientAddr(r))
+	topics, err := ParseTopics(r.URL.Query().Get("topics"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	st, first, err := s.hub.join(clientAddr(r), topics)
 	switch {
 	case errors.Is(err, ErrTooMany):
 		w.Header().Set("Retry-After", "30")
@@ -188,17 +197,54 @@ func (s *Server) streamLife() time.Duration {
 	return s.life - time.Duration(rand.Int64N(tenth))
 }
 
-// sheet takes a live run's sheet from the clock and sends each stream what
-// it changed.
-func (s *Server) sheet(w http.ResponseWriter, r *http.Request) {
+// fromClock reads a body only the clock may send. False: the request has been
+// refused, and answered.
+func (s *Server) fromClock(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || subtle.ConstantTimeCompare([]byte(auth), s.token) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return nil, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		http.Error(w, "body too large or unreadable", http.StatusRequestEntityTooLarge)
+		return nil, false
+	}
+	return body, true
+}
+
+// plays takes what a read of the plays changed from the clock and sends each
+// change to the streams that take its game.
+func (s *Server) plays(w http.ResponseWriter, r *http.Request) {
+	body, ok := s.fromClock(w, r)
+	if !ok {
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSheet))
+	changes, err := ParsePlays(body)
 	if err != nil {
-		http.Error(w, "sheet too large or unreadable", http.StatusRequestEntityTooLarge)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	p := s.hub.PublishPlays(changes)
+	plays := 0
+	for _, c := range changes {
+		plays += len(c.Plays)
+	}
+	s.log.Info().
+		Str("event", "wire_plays_published").
+		Int("changes", len(changes)).
+		Int("plays", plays).
+		Int("sent", p.Sent).
+		Int("bytes", p.Bytes).
+		Msg("wire_plays_published")
+	writeJSON(w, http.StatusOK, map[string]any{"changes": len(changes), "sent": p.Sent})
+}
+
+// sheet takes a live run's sheet from the clock and sends each stream what
+// it changed.
+func (s *Server) sheet(w http.ResponseWriter, r *http.Request) {
+	body, ok := s.fromClock(w, r)
+	if !ok {
 		return
 	}
 	sheet, err := ParseSheet(body)

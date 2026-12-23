@@ -7,6 +7,9 @@ import (
 	"github.com/court-vision/typestry/go/dataplatform"
 )
 
+// sheetOnly is what a stream that names no topic subscribes to.
+var sheetOnly = Topics{Sheet: true}
+
 func publish(t *testing.T, h *Hub, body string) Published {
 	t.Helper()
 	return h.Publish(mustSheet(t, body))
@@ -44,7 +47,7 @@ func queued(st *stream) []string {
 
 func TestAStreamStartsFromTheHeldSheet(t *testing.T) {
 	h := NewHub(10, 10, 4)
-	st, first, err := h.join("1.2.3.4")
+	st, first, err := h.join("1.2.3.4", sheetOnly)
 	if err != nil || first != nil {
 		t.Fatalf("before any sheet: first %q, err %v", first, err)
 	}
@@ -58,7 +61,7 @@ func TestAStreamStartsFromTheHeldSheet(t *testing.T) {
 		t.Fatalf("snapshot frame: %q", frames)
 	}
 
-	late, first, err := h.join("5.6.7.8")
+	late, first, err := h.join("5.6.7.8", sheetOnly)
 	if err != nil || !strings.HasPrefix(string(first), "id: 1\nevent: snapshot\n") {
 		t.Fatalf("a later stream starts from the sheet: %q, %v", first, err)
 	}
@@ -70,7 +73,7 @@ func TestAStreamStartsFromTheHeldSheet(t *testing.T) {
 func TestARunSendsWhatChangedAndThenTheFinals(t *testing.T) {
 	h := NewHub(10, 10, 4)
 	publish(t, h, night)
-	st, _, _ := h.join("1.2.3.4")
+	st, _, _ := h.join("1.2.3.4", sheetOnly)
 
 	if p := publish(t, h, strings.ReplaceAll(night, "01:30:00", "01:30:15")); p.Kind() != "none" || p.Bytes != 0 {
 		t.Fatalf("stamps only: %+v", p)
@@ -101,7 +104,7 @@ func TestARunSendsWhatChangedAndThenTheFinals(t *testing.T) {
 
 func TestAStreamThatFallsBehindIsCut(t *testing.T) {
 	h := NewHub(10, 10, 1)
-	st, _, _ := h.join("1.2.3.4")
+	st, _, _ := h.join("1.2.3.4", sheetOnly)
 	publish(t, h, night)
 	publish(t, h, strings.ReplaceAll(night, "2026-12-11", "2026-12-12"))
 	select {
@@ -120,21 +123,21 @@ func TestAStreamThatFallsBehindIsCut(t *testing.T) {
 
 func TestTheCaps(t *testing.T) {
 	h := NewHub(3, 2, 4)
-	a1, _, _ := h.join("1.2.3.4")
-	if _, _, err := h.join("1.2.3.4"); err != nil {
+	a1, _, _ := h.join("1.2.3.4", sheetOnly)
+	if _, _, err := h.join("1.2.3.4", sheetOnly); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.join("1.2.3.4"); err != ErrTooMany {
+	if _, _, err := h.join("1.2.3.4", sheetOnly); err != ErrTooMany {
 		t.Fatalf("third from one address: %v", err)
 	}
-	if _, _, err := h.join("5.6.7.8"); err != nil {
+	if _, _, err := h.join("5.6.7.8", sheetOnly); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.join("9.9.9.9"); err != ErrFull {
+	if _, _, err := h.join("9.9.9.9", sheetOnly); err != ErrFull {
 		t.Fatalf("over the wire's cap: %v", err)
 	}
 	h.leave(a1)
-	if _, _, err := h.join("1.2.3.4"); err != nil {
+	if _, _, err := h.join("1.2.3.4", sheetOnly); err != nil {
 		t.Fatalf("a place freed: %v", err)
 	}
 	h.CloseAll()
@@ -146,7 +149,7 @@ func TestTheCaps(t *testing.T) {
 	if s := h.Status(); s.Streams != 0 || s.Addresses != 0 {
 		t.Fatalf("after CloseAll: %+v", s)
 	}
-	if st, _, err := h.join("1.2.3.4"); err != ErrClosed || st != nil {
+	if st, _, err := h.join("1.2.3.4", sheetOnly); err != ErrClosed || st != nil {
 		t.Fatalf("a join while shutting down: %v", err)
 	}
 	if s := h.Status(); s.Streams != 0 || s.Addresses != 0 {
@@ -157,7 +160,7 @@ func TestTheCaps(t *testing.T) {
 func TestASnapshotRunStillSendsItsFinals(t *testing.T) {
 	h := NewHub(10, 10, 4)
 	publish(t, h, night)
-	st, _, _ := h.join("1.2.3.4")
+	st, _, _ := h.join("1.2.3.4", sheetOnly)
 
 	// The game ends and, in the same run, the not-yet-tipped game's row goes.
 	final := strings.Replace(night, `"period": 3, "game_clock": "PT08M12.00S", "game_status": 2,`, `"period": 4, "game_clock": "", "game_status": 3,`, 1)

@@ -352,16 +352,16 @@ func TestRegisterAllWithoutTargets(t *testing.T) {
 	}
 }
 
-// TestOnlyLiveStatsFeedsTheWire: each live-stats answer goes to the live wire
-// when the clock has one, and no other job's does.
-func TestOnlyLiveStatsFeedsTheWire(t *testing.T) {
+// TestOnlyLiveStatsAnswersAreHandedOn: each live-stats answer goes on (to the
+// live wire and the plays reader), and no other job's does.
+func TestOnlyLiveStatsAnswersAreHandedOn(t *testing.T) {
 	log := zerolog.New(io.Discard)
 	cfg := &config.Config{DataPlatformURL: "http://data.test", PipelineAuth: "test-token", RequestTimeout: time.Second}
 	client := pipeline.NewClient(cfg, log)
 	rep := reporter.New(cfg.DataPlatformURL, cfg.PipelineAuth, log)
 
 	var got []string
-	defs := RegisterAll(client, Targets{Wire: func(a string) { got = append(got, a) }}, rep, log)
+	defs := RegisterAll(client, Targets{Live: func(a string) { got = append(got, a) }}, rep, log)
 	fed := 0
 	for _, def := range defs {
 		tt, ok := def.Task.(*task.TriggerTask)
@@ -370,7 +370,7 @@ func TestOnlyLiveStatsFeedsTheWire(t *testing.T) {
 		}
 		fed++
 		if def.Name != "live-stats" {
-			t.Errorf("%s feeds the wire", def.Name)
+			t.Errorf("%s hands its answers on", def.Name)
 		}
 		tt.Then("answer")
 	}
@@ -380,7 +380,7 @@ func TestOnlyLiveStatsFeedsTheWire(t *testing.T) {
 
 	for _, def := range RegisterAll(client, Targets{}, rep, log) {
 		if tt, ok := def.Task.(*task.TriggerTask); ok && tt.Then != nil {
-			t.Errorf("%s has a Then with no wire", def.Name)
+			t.Errorf("%s has a Then with nobody to take it", def.Name)
 		}
 	}
 }

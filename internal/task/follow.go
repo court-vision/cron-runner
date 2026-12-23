@@ -30,7 +30,7 @@ type FollowedTask struct {
 func (t *FollowedTask) Name() string { return t.First.Name() }
 
 func (t *FollowedTask) Run(ctx context.Context) error {
-	answer, err := t.First.run(ctx)
+	answer, err := t.First.run(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -39,7 +39,7 @@ func (t *FollowedTask) Run(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, t.FollowTimeout)
 	defer cancel()
-	followed, err := t.Follow.run(ctx)
+	followed, err := t.Follow.run(ctx, nil)
 	if err != nil {
 		return nil // logged and reported by its own run
 	}

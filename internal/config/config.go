@@ -35,9 +35,10 @@ type Config struct {
 	// ops.events), and nothing makes the pickups or starts Dime's turns.
 	APIURL string
 
-	// The live wire (cmd/live-wire), which streams live stats to browsers:
-	// each live-stats answer's sheet is sent to it. Optional: without both the
-	// URL and the token the sheets go nowhere.
+	// The live wire (cmd/live-wire), which streams live stats and plays to
+	// browsers: each live-stats answer's sheet is sent to it, and what each read
+	// of the plays changed. Optional: without both the URL and the token they
+	// go nowhere (the plays are still read, and kept).
 	LiveWireURL   string
 	LiveWireToken string
 
