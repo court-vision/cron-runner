@@ -3,9 +3,13 @@ package retry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,5 +164,39 @@ func TestDoCancelledDuringBackoffReportsRealAttempts(t *testing.T) {
 	}
 	if !errors.Is(res.FinalError, context.Canceled) {
 		t.Errorf("FinalError = %v, want context.Canceled", res.FinalError)
+	}
+}
+
+// Each answer that is asked for again is read out and closed, so the attempts
+// share one connection; the last answer is the caller's to read.
+func TestDoLetsGoOfTheAnswersItDoesNotKeep(t *testing.T) {
+	var connections, asked atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		fmt.Fprintf(w, "answer %d", asked.Add(1))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := Do(context.Background(), srv.Client(), req, fastCfg(2), zerolog.New(io.Discard))
+	if res.Response == nil {
+		t.Fatalf("no response: %v", res.FinalError)
+	}
+	defer res.Response.Body.Close()
+	body, err := io.ReadAll(res.Response.Body)
+	if err != nil || string(body) != "answer 3" {
+		t.Errorf("last answer = %q, %v, want %q", body, err, "answer 3")
+	}
+	if n := connections.Load(); n != 1 {
+		t.Errorf("%d connections for %d attempts, want 1", n, res.Attempts)
 	}
 }

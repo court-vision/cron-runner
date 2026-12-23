@@ -2,6 +2,7 @@ package retry
 
 import (
 	"context"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -151,6 +152,7 @@ func Do(ctx context.Context, client *http.Client, req *http.Request, cfg Config,
 				Int("status", resp.StatusCode).
 				Int("attempt", attempt+1).
 				Msg("retryable error received")
+			discard(resp)
 		}
 	}
 
@@ -159,4 +161,16 @@ func Do(ctx context.Context, client *http.Client, req *http.Request, cfg Config,
 		Attempts:   attempts,
 		FinalError: lastErr,
 	}
+}
+
+// discardMax is how much of an answer that isn't kept is read so that its
+// connection can be used again; a longer one costs the connection.
+const discardMax = 64 << 10
+
+// discard reads out and closes the answer to an attempt that is made again. An
+// answer left open would hold its connection until the client's timeout. Its
+// headers can still be read (Retry-After).
+func discard(resp *http.Response) {
+	_, _ = io.CopyN(io.Discard, resp.Body, discardMax)
+	_ = resp.Body.Close()
 }
