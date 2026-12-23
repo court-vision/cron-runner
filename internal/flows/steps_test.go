@@ -146,6 +146,34 @@ func TestAStepThatIsAJobsRunIsReported(t *testing.T) {
 	}
 }
 
+// An answer that can't be read is a run that failed: tried again by the flow, and
+// reported as one, or a job that never gets an answer would look well.
+func TestAnAnswerThatCantBeReadIsAFailedRun(t *testing.T) {
+	platform := newFakeBackend("tok")
+	srv := httptest.NewServer(platform)
+	defer srv.Close()
+	services := Connect(Config{BackendURL: srv.URL, Token: "tok", DataPlatformURL: srv.URL, FeaturesURL: srv.URL, FeaturesToken: "tok"}, zerolog.Nop())
+	platform.answers(jobRuns, struct{}{})
+	platform.answers(dataplatform.LookAtNightPath("2026-12-22"), nil) // {"data": null}
+	platform.answers(dataplatform.LookAtMorningPath("2026-12-23"), bare("<html>"))
+	platform.answers("/v1/rerun", cutOff(`{"refreshed":`))
+
+	if _, err := services.DataPlatform.LookAtNight(t.Context(), "2026-12-22", dataplatform.Look{}); err == nil || restate.IsTerminalError(err) {
+		t.Fatalf("no data = %v", err)
+	}
+	if _, err := services.DataPlatform.LookAtMorning(t.Context(), "2026-12-23", dataplatform.Look{}); err == nil || restate.IsTerminalError(err) {
+		t.Fatalf("not json = %v", err)
+	}
+	if _, err := services.Features.Rerun(t.Context()); err == nil || restate.IsTerminalError(err) {
+		t.Fatalf("an answer cut off = %v", err)
+	}
+	want := map[string]string{"post-game": "failure 200", "daily-rankings": "failure 200", "engine-rerun": "failure 0"}
+	waitUntil(t, "the reports", func() bool { return len(reported(t, platform)) == len(want) })
+	if got := reported(t, platform); !maps.Equal(got, want) {
+		t.Fatalf("reported %v, want %v", got, want)
+	}
+}
+
 const jobRuns = "/v1/internal/cron/job-runs"
 
 // reported is each job the data platform heard of, and how its last run went.

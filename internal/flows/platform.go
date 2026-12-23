@@ -66,7 +66,7 @@ type rerun struct {
 // the new state is published. The answer isn't in the envelope the other
 // services share, so it is read as it came.
 func (f *Features) Rerun(ctx context.Context) (rerun, error) {
-	raw, err := f.as("engine-rerun").send(ctx, quickTimeout, "/v1/rerun", map[string]string{"trigger": "flow"}) // for its log
+	raw, err := f.as("engine-rerun").send(ctx, quickTimeout, "/v1/rerun", map[string]string{"trigger": "flow"}, nil) // for its log
 	if err != nil {
 		return rerun{}, err
 	}

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,6 +70,29 @@ func gameNightsEndToEnd(t *testing.T, platform, engine *fakeBackend) {
 		waitUntil(t, "the object cleared", func() bool { return len(engineState()) == 0 })
 		if kept() != 2 {
 			t.Fatalf("prices kept %d times", kept())
+		}
+	})
+
+	t.Run("an engine run an operator cancels is marked stopped", func(t *testing.T) {
+		until := make(held)
+		engine.answers(rerunPath, newPrices, unmoved)
+		platform.answers(dataplatform.KeepNightPricesPath(), until)
+		pokeIt("verdict.changed")
+		var timer string
+		waitUntil(t, "a run timed", func() bool { timer = strings.Trim(engineState()["timer"], `"`); return timer != "" })
+		waitUntil(t, "the prices being kept", func() bool { return kept() == 1 })
+		cancelInvocation(t, timer)
+		time.Sleep(time.Second) // the cancel reaches the run before its call answers
+		close(until)
+		waitUntil(t, "the run marked stopped", func() bool { return engineState()["stopped"] == "true" })
+		pokeIt("by hand")
+		waitUntil(t, "the next poke's run", func() bool { return runs() == 2 && len(engineState()) == 0 })
+	})
+
+	t.Run("there is one engine to poke", func(t *testing.T) {
+		raw, _ := json.Marshal(dataplatform.Poke{Why: "by hand"})
+		if status, out := sendTo(t, dataplatform.EngineObject, "wnba", dataplatform.EnginePokeCommand, raw, "", ""); status < 400 {
+			t.Fatalf("poke = %d %s", status, out)
 		}
 	})
 
@@ -184,12 +208,9 @@ func gameNightsEndToEnd(t *testing.T, platform, engine *fakeBackend) {
 	})
 
 	t.Run("each run was reported", func(t *testing.T) {
-		var got map[string]string
-		waitUntil(t, "the reports", func() bool { got = reported(t, platform); return len(got) >= 6 })
+		// They are sent off the flow's path, so each may come a moment later
 		for _, job := range []string{"post-game", "daily-rankings", "data-quality", "day-turn", "engine-rerun", "night-prices"} {
-			if got[job] != "success 200" {
-				t.Errorf("%s: last reported %q", job, got[job])
-			}
+			waitUntil(t, job+" reported", func() bool { return reported(t, platform)[job] == "success 200" })
 		}
 	})
 }

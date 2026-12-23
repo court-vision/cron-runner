@@ -171,6 +171,31 @@ func TestANightIsSentWhenItReadsDifferently(t *testing.T) {
 	}
 }
 
+func TestANightRestateDidntTakeIsSentUntilItDoes(t *testing.T) {
+	r := newRestate(t)
+	r.set(http.StatusServiceUnavailable, nil)
+	n := NewNights(New(r.URL, token), zerolog.Nop())
+	n.retry = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go n.Run(ctx)
+	n.Offer(liveStats(final))
+	waitFor(t, "the first tries", func() bool { return len(r.sent()) >= 2 })
+	// The answers go on to the next night, then say nothing of any
+	next := `{"night":"2026-12-23","final":false}`
+	n.Offer(liveStats(next))
+	n.Offer(liveStats("null"))
+	r.set(0, nil)
+	waitFor(t, "both taken", func() bool { n.mu.Lock(); defer n.mu.Unlock(); return len(n.pending) == 0 })
+	if got := r.sent(); got[len(got)-2] != final || got[len(got)-1] != next {
+		t.Fatalf("sent %q", got)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if tries := len(r.sent()); tries != len(r.keys()) || n.failures != 0 {
+		t.Fatalf("still sending: %d, %d failures", tries, n.failures)
+	}
+}
+
 func TestANightRestateDidntTakeGoesWithTheNextAnswer(t *testing.T) {
 	r := newRestate(t)
 	r.set(http.StatusServiceUnavailable, nil)
@@ -221,11 +246,11 @@ func TestAnAnswerWithoutANightSendsNothing(t *testing.T) {
 	var logs bytes.Buffer
 	n := NewNights(New(r.URL, token), zerolog.New(&logs))
 	for _, answer := range []string{liveStats("null"), `{"status":"success","data":{"status":"skipped","quiet":true}}`} {
-		if n.Offer(answer); n.pending != nil || logs.Len() != 0 {
+		if n.Offer(answer); len(n.pending) != 0 || logs.Len() != 0 {
 			t.Fatalf("%s: holds %+v, logged %s", answer, n.pending, &logs)
 		}
 	}
-	if n.Offer(`not json`); n.pending != nil || !strings.Contains(logs.String(), "night_answer_unread") {
+	if n.Offer(`not json`); len(n.pending) != 0 || !strings.Contains(logs.String(), "night_answer_unread") {
 		t.Fatalf("holds %+v, logged %s", n.pending, &logs)
 	}
 }

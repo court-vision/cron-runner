@@ -542,8 +542,8 @@ final, game logs stored, the batch that is running). A pipeline that failed is a
 time it is tried again; a call that fails is the usual miss, 30 seconds out and doubling.
 
 - **The night's state** goes from the clock to `Night/{date}/state` whenever it reads differently from the last
-  one Restate took: signed, and off the live-stats job's path. One that didn't get through goes with the next
-  answer. It is a state, not a change: a clock that starts anew sends it once more and nothing happens, also
+  one Restate took: signed, and off the live-stats job's path. One that didn't get through is kept
+  and sent again until it does. It is a state, not a change: a clock that starts anew sends it once more and nothing happens, also
   once the night is closed, since a closed night keeps `memory`, `lines_at` and `closed`.
 - **Pokes of the engine** that come within about two seconds are one run, and one that comes during a run sets
   another. A run the engine doesn't answer is timed again. When it published new prices, the same run has the data
@@ -558,14 +558,20 @@ time it is tried again; a call that fails is the usual miss, 30 seconds out and 
   analyst's run. One cut off by a deploy of this service is asked for again by the new build, and the data
   platform answers that it is running and when to look back.
 
-**Moving over, and back.** Two services' variables do it, in this order. `flows` gets `DATA_PLATFORM_URL`,
-`FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN`: it then serves the four objects and reads their timers. Then `clock`
-gets `RESTATE_INGRESS_URL`: it stops running their jobs and says where the night stands. In between both run the
-same work, so make the second change soon after the first: what one did the other finds done, but the morning check
+**Moving over, and back.** Three services' variables do it, on a day without games or with few, once the night before
+is closed and its morning done, and not between 3 and 7 AM ET (the day turns and the morning check runs then):
+
+1. `flows` gets `DATA_PLATFORM_URL`, `FEATURES_SERVER_ENDPOINT` and `FEATURES_TOKEN`. It then serves the four objects
+   and reads their timers. Go on once its log says `timers read back from the database` for the list `game-nights`.
+2. `data-platform` gets `RESTATE_INGRESS_URL`: the dashboard's button pokes the engine's object.
+3. `clock` gets `RESTATE_INGRESS_URL`: it stops running their jobs and says where the night stands.
+
+Between 1 and 3 both run the same work, so be quick: what one did the other finds done, but the morning check
 (`data-quality`) would run, and mail, twice.
 
-To go back, unset the clock's variable, then the flows' three; a timer that comes due while the four objects aren't
-served waits in Restate until they are again. The jobs that only have due events need theirs: `post-game`'s come
+To go back, unset the flows' three, then the clock's variable, then the data platform's: for a moment nobody runs the
+work, which the clock's jobs then find still to do. A timer that comes due while the four objects aren't served waits
+in Restate until they are again, and its look asks the data platform what is due at that time. The jobs that only have due events need theirs: `post-game`'s come
 with the next night, but `playoffs.due` and `preseason_market.due` are deleted 14 days past their time, so after a
 longer stay set each due once, as backend migration 0075 did
 (`SELECT ops.emit_due('playoffs.due', '{}'::jsonb, now())`).

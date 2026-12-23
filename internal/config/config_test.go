@@ -33,7 +33,8 @@ func TestLoadHTTPPortFallsBackToPORT(t *testing.T) {
 func TestLoadRestateIngressURL(t *testing.T) {
 	t.Setenv("DATA_PLATFORM_URL", "http://data.test")
 	t.Setenv("PIPELINE_API_TOKEN", "test-token")
-	for value, ok := range map[string]bool{"": true, "http://restate.railway.internal:8080": true, "restate.railway.internal:8080": false, "restate": false} {
+	for value, ok := range map[string]bool{"": true, "http://restate.railway.internal:8080": true, "restate.railway.internal:8080": false,
+		"ftp://restate:8080": false, "restate": false} {
 		t.Setenv("RESTATE_INGRESS_URL", value)
 		cfg, err := Load()
 		if (err == nil) != ok {

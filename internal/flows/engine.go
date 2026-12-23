@@ -59,8 +59,11 @@ func (e Engine) Definition() restate.ServiceDefinition {
 // Poke times a run, unless one as soon is timed already, and answers when it is.
 //
 // It takes one from anybody, unsigned: all a poke can do is have the engine read
-// what our own tables say.
+// what our own tables say. There is one key, so that every poke meets the same timer.
 func (e Engine) Poke(ctx restate.ObjectContext, said dataplatform.Poke) (dataplatform.Taken, error) {
+	if key := restate.Key(ctx); key != ingress.EngineKey {
+		return dataplatform.Taken{}, restate.TerminalErrorf("there is no engine %q, only %q", key, ingress.EngineKey)
+	}
 	at, err := restate.Run(ctx, func(restate.RunContext) (time.Time, error) {
 		// To the second, as the object keeps it: the next poke then compares with the time itself.
 		return time.Now().Add(pokeSettle).Round(time.Second), nil
@@ -87,11 +90,7 @@ func (e Engine) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, e
 	}
 	ran, unanswered := once(ctx, "rerun", e.Features.Rerun)
 	if unanswered == nil && ran.NewPrices {
-		kept, err := e.keepPrices(ctx, rest)
-		if err != nil {
-			return restate.Void{}, err
-		}
-		rest = kept
+		rest, unanswered = e.keepPrices(ctx, rest)
 	}
 	// The next run is the next poke's: nothing is left to time, unless this one wasn't answered.
 	if err := e.timer().next(ctx, nil, unanswered); err != nil {
@@ -105,7 +104,8 @@ func (e Engine) Fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, e
 
 // keepPrices has the data platform keep the night's new prices, and answers until
 // when there are none to keep. A call that fails is given up on after three tries:
-// the engine has its new prices either way, and the next ones are kept again.
+// the engine has its new prices either way, and the next ones are kept again. The only
+// error it returns is Restate's own: the run was cancelled, say.
 func (e Engine) keepPrices(ctx restate.ObjectContext, rest *time.Time) (*time.Time, error) {
 	if rest != nil {
 		now, err := restate.Run(ctx, func(restate.RunContext) (time.Time, error) { return time.Now(), nil }, restate.WithName("now"))
@@ -117,6 +117,9 @@ func (e Engine) keepPrices(ctx restate.ObjectContext, rest *time.Time) (*time.Ti
 		return e.DataPlatform.KeepNightPrices(rc)
 	}, restate.WithName("night_prices"), restate.WithMaxRetryAttempts(3), restate.WithInitialRetryInterval(500*time.Millisecond),
 		restate.WithRetryIntervalFactor(2))
+	if cancelled(err) {
+		return rest, err
+	}
 	if err != nil {
 		ctx.Log().Error("the night's prices weren't kept", "error", err.Error())
 		return rest, nil

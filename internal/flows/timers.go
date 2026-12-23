@@ -146,8 +146,9 @@ func (t Timers) in(ctx restate.ObjectContext, wait time.Duration) error {
 }
 
 // AskToRestore calls restore on the key of each list through Restate's ingress: the
-// last step of starting, once Restate lists this build. It gives up on one after a
-// few tries; what a flow already holds isn't touched by that.
+// last step of starting, once Restate lists this build. A list nobody could be asked
+// for is asked for until ctx ends: what the clock used to run by itself has no other
+// first time. What a flow already holds isn't touched by that.
 func AskToRestore(ctx context.Context, to *ingress.Client, lists []string, log zerolog.Logger) bool {
 	all := true
 	for _, list := range lists {
@@ -158,20 +159,22 @@ func AskToRestore(ctx context.Context, to *ingress.Client, lists []string, log z
 
 func askFor(ctx context.Context, to *ingress.Client, list string, log zerolog.Logger) bool {
 	wait := time.Second
-	for attempt := 1; attempt <= 6; attempt++ {
+	for attempt := 1; ; attempt++ {
 		err := to.Send(ctx, ingress.Message{Object: TimersObject, Key: list, Handler: restoreHandler})
 		if err == nil {
 			log.Info().Int("attempt", attempt).Msg("timers asked for")
 			return true
 		}
-		log.Warn().Err(err).Int("attempt", attempt).Msg("asking for the timers: retry")
+		said := log.Warn()
+		if attempt >= 6 {
+			said = log.Error() // a minute of it: what was stored outside the flows is untimed until this gets in
+		}
+		said.Err(err).Int("attempt", attempt).Msg("asking for the timers: retry")
 		select {
 		case <-ctx.Done():
 			return false
 		case <-time.After(wait):
 		}
-		wait *= 2
+		wait = min(wait*2, time.Minute)
 	}
-	log.Error().Msg("the timers were not asked for: what was stored outside the flows stays untimed until the next start")
-	return false
 }

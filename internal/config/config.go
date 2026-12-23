@@ -126,8 +126,8 @@ func (c *Config) Validate() error {
 	}
 	// A mistake here would leave the night's work to nobody, so the clock doesn't start on one.
 	if c.RestateIngressURL != "" {
-		if u, err := url.Parse(c.RestateIngressURL); err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("RESTATE_INGRESS_URL is not a URL: %q", c.RestateIngressURL)
+		if u, err := url.Parse(c.RestateIngressURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("RESTATE_INGRESS_URL is not an http(s) URL: %q", c.RestateIngressURL)
 		}
 	}
 	return nil

@@ -27,12 +27,18 @@ type fakeBackend struct {
 	release chan struct{}       // lets it go on to its next step
 
 	said map[string][]any // per path: what each call in turn is answered (the last one from then on): a
-	// message, a bare answer, or an HTTP code that refuses the call
+	// message, a bare answer, one cut off or held, or an HTTP code that refuses the call
 	asked map[string][]string // per path: the bodies it was sent
 }
 
 // bare is an answer sent as it is, outside the services' envelope.
 type bare string
+
+// cutOff is an answer whose body breaks off after this.
+type cutOff string
+
+// held is a refusal that waits until the test closes it.
+type held chan struct{}
 
 // answers scripts a route: what each call to path is answered, in turn, the last
 // one from then on. An int refuses the call with that HTTP code.
@@ -66,7 +72,19 @@ func (f *fakeBackend) say(w http.ResponseWriter, path string, body io.Reader) bo
 		http.Error(w, `{"message":"refused"}`, code)
 		return true
 	}
+	if until, ok := said[0].(held); ok {
+		f.mu.Unlock()
+		<-until
+		f.mu.Lock()
+		http.Error(w, `{"message":"refused"}`, http.StatusServiceUnavailable)
+		return true
+	}
 	w.Header().Set("Content-Type", "application/json")
+	if text, ok := said[0].(cutOff); ok {
+		w.Header().Set("Content-Length", strconv.Itoa(len(text)+1))
+		_, _ = io.WriteString(w, string(text))
+		return true
+	}
 	if text, ok := said[0].(bare); ok {
 		_, _ = io.WriteString(w, string(text))
 		return true

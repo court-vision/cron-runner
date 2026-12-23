@@ -59,24 +59,27 @@ func (c client) as(job string) client {
 // post sends one step and reads the answer in its envelope.
 func post[A any](ctx context.Context, c client, limit time.Duration, route string, body any) (A, error) {
 	var none A
-	raw, err := c.send(ctx, limit, route, body)
-	if err != nil {
-		return none, err
-	}
 	var envelope struct {
 		Data *A `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &envelope); err != nil || envelope.Data == nil {
-		return none, fmt.Errorf("%s: unreadable answer: %.300s", route, raw)
+	_, err := c.send(ctx, limit, route, body, func(raw []byte) error {
+		if err := json.Unmarshal(raw, &envelope); err != nil || envelope.Data == nil {
+			return fmt.Errorf("unreadable answer: %.300s", raw)
+		}
+		return nil
+	})
+	if err != nil {
+		return none, err
 	}
 	return *envelope.Data, nil
 }
 
 // send makes the call, reports it if it is a job's, and returns the answer as it
-// came. A refusal the route made (a 4xx other than 408/429: a bad token, a body
+// came. read (nil: any answer will do) makes sense of the answer first: one it can't
+// is a call that failed, in the report as well. A refusal the route made (a 4xx other than 408/429: a bad token, a body
 // it can't read) is terminal, since sending it again changes nothing; anything
 // else is an error for Restate to retry.
-func (c client) send(ctx context.Context, limit time.Duration, route string, body any) ([]byte, error) {
+func (c client) send(ctx context.Context, limit time.Duration, route string, body any, read func([]byte) error) ([]byte, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, restate.ToTerminalError(err)
@@ -95,6 +98,10 @@ func (c client) send(ctx context.Context, limit time.Duration, route string, bod
 		err = fmt.Errorf("%s: %w", route, err)
 	} else if status >= 400 {
 		err = fmt.Errorf("%s: %d %s", route, status, strings.TrimSpace(string(raw[:min(len(raw), 300)])))
+	} else if read != nil {
+		if err = read(raw); err != nil {
+			err = fmt.Errorf("%s: %w", route, err)
+		}
 	}
 	c.report(start, status, raw, err)
 	if err != nil {
@@ -112,7 +119,10 @@ func (c client) do(req *http.Request) (int, []byte, error) {
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("the answer (%d) broke off: %w", resp.StatusCode, err)
+	}
 	return resp.StatusCode, raw, nil
 }
 
