@@ -10,20 +10,35 @@
 // push: nothing watches a table, and the clock stays the only thing that
 // ticks. The "Pushed live stats" plan has the why.
 //
-// What a browser gets, on one stream (GET /v1/live/stream), each event a
-// LiveSheet:
+// The wire is a small pub/sub: the clock publishes, a stream (GET
+// /v1/live/stream?topics=) subscribes to topics, and the hub sends each event to
+// the streams that take it. Nothing in it is a browser's: whatever can hold an
+// HTTP request open can subscribe, a terminal too.
+//
+// On the topic "sheet" (the one a stream gets when it asks for none), each event
+// a LiveSheet:
 //
 //	snapshot  when it connects, and when the night changes: the whole sheet
 //	lines     after a run that changed something: only the games and lines
 //	          that changed, whole
 //	final     a game whose status went to final (3) on that run: that game
 //
-// plus a comment line every 20 s so idle proxies keep the stream, and an end
-// after 10 minutes (Railway closes a request at 15), after which the browser
-// reconnects on its own and gets a fresh snapshot. Nothing on the stream is
-// private: it is what GET /v1/live/players/today already serves to anyone.
+// On "plays" (every game) and "plays:<game id>" (one game), each event a
+// PlaysChange:
 //
-// The sheet is the data-platform's, so its types come from that service's
+//	plays     what a read of one game's plays changed: plays new or corrected,
+//	          whole, those the NBA took back, and the revision that leads to
+//
+// The wire keeps no plays. A subscriber reads the game from the API (GET
+// /v1/games/{date}/{game_id}/plays) once, lays each change over it, and reads it
+// again when a revision was skipped and each time its stream comes up.
+//
+// Every stream also gets a comment line every 20 s, so idle proxies keep it,
+// and an end after 10 minutes (Railway closes a request at 15), after which the
+// browser reconnects on its own; on the sheet it gets a fresh snapshot. Nothing on the wire
+// is private: it is what the API already serves to anyone.
+//
+// The messages are the data-platform's, so their types come from that service's
 // contract (typestry), here and in the browser. A sheet passes through these
 // types: a field the data-platform adds goes out once this build knows it.
 package wire

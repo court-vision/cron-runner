@@ -463,16 +463,16 @@ func TestRegisterAllWithoutTargets(t *testing.T) {
 	}
 }
 
-// TestOnlyLiveStatsFeedsTheWire: each live-stats answer goes to the live wire and
-// to the night's object in the flows, whichever the clock has, and no other job's does.
-func TestOnlyLiveStatsFeedsTheWire(t *testing.T) {
+// TestOnlyLiveStatsAnswersAreHandedOn: each live-stats answer goes on (to the
+// live wire, the plays reader and the night's object), and no other job's does.
+func TestOnlyLiveStatsAnswersAreHandedOn(t *testing.T) {
 	log := zerolog.New(io.Discard)
 	cfg := &config.Config{DataPlatformURL: "http://data.test", PipelineAuth: "test-token", RequestTimeout: time.Second}
 	client := pipeline.NewClient(cfg, log)
 	rep := reporter.New(cfg.DataPlatformURL, cfg.PipelineAuth, log)
 
 	var got []string
-	defs := RegisterAll(client, Targets{Wire: func(a string) { got = append(got, a) }}, rep, log)
+	defs := RegisterAll(client, Targets{Live: func(a string) { got = append(got, a) }}, rep, log)
 	fed := 0
 	for _, def := range defs {
 		tt, ok := def.Task.(*task.TriggerTask)
@@ -481,7 +481,7 @@ func TestOnlyLiveStatsFeedsTheWire(t *testing.T) {
 		}
 		fed++
 		if def.Name != "live-stats" {
-			t.Errorf("%s feeds the wire", def.Name)
+			t.Errorf("%s hands its answers on", def.Name)
 		}
 		tt.Then("answer")
 	}
@@ -489,22 +489,9 @@ func TestOnlyLiveStatsFeedsTheWire(t *testing.T) {
 		t.Fatalf("live-stats fed %d, got %q", fed, got)
 	}
 
-	var nights []string
-	hear := func(a string) { nights = append(nights, a) }
-	for _, targets := range []Targets{{Nights: hear}, {Wire: func(string) {}, Nights: hear}} {
-		for _, def := range RegisterAll(client, targets, rep, log) {
-			if tt, ok := def.Task.(*task.TriggerTask); ok && tt.Then != nil {
-				tt.Then("answer from " + def.Name)
-			}
-		}
-	}
-	if want := []string{"answer from live-stats", "answer from live-stats"}; !slices.Equal(nights, want) {
-		t.Fatalf("the nights heard %q", nights)
-	}
-
 	for _, def := range RegisterAll(client, Targets{}, rep, log) {
 		if tt, ok := def.Task.(*task.TriggerTask); ok && tt.Then != nil {
-			t.Errorf("%s has a Then with no wire", def.Name)
+			t.Errorf("%s has a Then with nobody to take it", def.Name)
 		}
 	}
 }

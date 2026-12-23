@@ -65,32 +65,42 @@ func main() {
 	} else {
 		log.Warn().Str("event", "api_jobs_off").Msg("BACKEND_INTERNAL_URL is not set: the backend's jobs (dime-checkins, question-retention, dime-events, late-scratch) are not registered")
 	}
-	// The live wire: each live-stats answer's sheet goes on to it, off the
-	// job's path (the forwarder sends; the job only hands it over).
-	sendCtx, stopSending := context.WithCancel(context.Background())
-	defer stopSending()
-	var toWire func(string)
+	// The live wire: each live-stats answer's sheet goes on to it, and so do the
+	// plays, off the jobs' path (the forwarder sends; a job only hands over).
+	liveCtx, stopLive := context.WithCancel(context.Background())
+	defer stopLive()
+	sheetToWire, playsToWire := func(string) {}, func(string) {}
 	if cfg.LiveWireURL != "" && cfg.LiveWireToken != "" {
 		fwd := wire.NewForwarder(cfg.LiveWireURL, cfg.LiveWireToken, log)
-		go fwd.Run(sendCtx)
-		toWire = fwd.Offer
+		go fwd.Run(liveCtx)
+		sheetToWire, playsToWire = fwd.Offer, fwd.OfferPlays
 	} else {
-		log.Warn().Str("event", "live_wire_off").Msg("LIVE_WIRE_URL and LIVE_WIRE_TOKEN are not both set: live sheets are not sent to the live wire")
+		log.Warn().Str("event", "live_wire_off").Msg("LIVE_WIRE_URL and LIVE_WIRE_TOKEN are not both set: live sheets and plays are not sent to the live wire")
 	}
-	targets := jobs.Targets{Features: features, API: api, Wire: toWire}
+	// The plays of the games each live-stats answer says are due, read beside
+	// that job's beat.
+	plays := jobs.NewPlaysReader(client, rep, playsToWire, log)
+	go plays.Run(liveCtx)
+	targets := jobs.Targets{Features: features, API: api}
 	// The durable flows: with Restate's address the game nights are theirs. The clock
 	// tells them where the night stands (off the job's path too) and what else the
 	// pricing engine reads has changed; without it the clock runs that work itself.
+	nightToFlows := func(string) {}
 	if cfg.RestateIngressURL != "" {
 		targets.Flows = ingress.New(cfg.RestateIngressURL, cfg.PipelineAuth)
 		nights := ingress.NewNights(targets.Flows, log)
-		go nights.Run(sendCtx)
-		targets.Nights = nights.Offer
+		go nights.Run(liveCtx)
+		nightToFlows = nights.Offer
 		log.Info().Str("event", "game_nights_in_flows").Str("restate", cfg.RestateIngressURL).
 			Msg("the game nights are the flows': their jobs are not registered here")
 	} else {
 		log.Info().Str("event", "game_nights_here").
 			Msg("RESTATE_INGRESS_URL is not set: this clock runs the game nights' jobs itself")
+	}
+	targets.Live = func(answer string) {
+		sheetToWire(answer)
+		plays.Offer(answer)
+		nightToFlows(answer)
 	}
 	for _, def := range jobs.RegisterAll(client, targets, rep, log) {
 		if err := sched.Register(def); err != nil {

@@ -71,17 +71,23 @@ func (t *TriggerTask) ReportName() string {
 }
 
 func (t *TriggerTask) Run(ctx context.Context) error {
-	_, err := t.run(ctx)
+	_, err := t.run(ctx, nil)
 	return err
 }
 
-// run is Run, and hands back the answer of a run that succeeded.
-func (t *TriggerTask) run(ctx context.Context) (string, error) {
+// RunWith is Run with a request body of the caller's: a call that says what it
+// asks for (the games whose plays are due).
+func (t *TriggerTask) RunWith(ctx context.Context, body []byte) error {
+	_, err := t.run(ctx, body)
+	return err
+}
+
+// run is RunWith, and hands back the answer of a run that succeeded.
+func (t *TriggerTask) run(ctx context.Context, body []byte) (string, error) {
 	cid := uuid.NewString()
 	log := t.Log.With().Str("correlation_id", cid).Logger()
 
 	// An event run sends the events that started it; a clock run sends no body.
-	var body []byte
 	events := EventsFrom(ctx)
 	if len(events) > 0 {
 		b, err := EventBody(events)

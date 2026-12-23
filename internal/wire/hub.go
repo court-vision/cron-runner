@@ -29,12 +29,14 @@ type Hub struct {
 	buffer     int
 
 	published uint64 // sheets taken
+	plays     uint64 // changes to a game's plays taken
 	dropped   uint64 // streams cut for falling behind
 	now       func() time.Time
 }
 
 // stream is one browser's stream: the frames waiting to be written to it.
 type stream struct {
+	topics Topics
 	frames chan []byte
 	addr   string
 	gone   chan struct{} // closed when the hub drops the stream
@@ -76,10 +78,10 @@ func frame(id uint64, event string, data []byte) []byte {
 	return b.Bytes()
 }
 
-// join opens a stream for addr. The first frame is the held sheet, when there
-// is one, taken with the stream's place in the same step so no event falls
-// between them.
-func (h *Hub) join(addr string) (*stream, []byte, error) {
+// join opens a stream for addr on topics. For one that takes the sheet the first
+// frame is the held one, when there is one, taken with the stream's place in the
+// same step so no event falls between them.
+func (h *Hub) join(addr string, topics Topics) (*stream, []byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -91,11 +93,11 @@ func (h *Hub) join(addr string) (*stream, []byte, error) {
 	if h.perAddr[addr] >= h.maxPerAddr {
 		return nil, nil, ErrTooMany
 	}
-	st := &stream{frames: make(chan []byte, h.buffer), addr: addr, gone: make(chan struct{})}
+	st := &stream{topics: topics, frames: make(chan []byte, h.buffer), addr: addr, gone: make(chan struct{})}
 	h.streams[st] = struct{}{}
 	h.perAddr[addr]++
 	var first []byte
-	if h.snapshot != nil {
+	if topics.Sheet && h.snapshot != nil {
 		first = frame(h.seq, "snapshot", h.snapshot)
 	}
 	return st, first, nil
@@ -120,22 +122,29 @@ func (h *Hub) remove(st *stream) {
 	close(st.gone)
 }
 
-// send queues f on every stream; h.mu held. A stream with no room left is cut.
-func (h *Hub) send(f []byte) {
+// send queues f on every stream whose topics take it, and says how many that
+// was; h.mu held. A stream with no room left is cut.
+func (h *Hub) send(f []byte, takes func(Topics) bool) int {
+	sent := 0
 	for st := range h.streams {
+		if !takes(st.topics) {
+			continue
+		}
 		select {
 		case st.frames <- f:
+			sent++
 		default:
 			h.dropped++
 			h.remove(st)
 		}
 	}
+	return sent
 }
 
 // Published is what one sheet did.
 type Published struct {
 	Change  Change
-	Streams int // streams it went to
+	Streams int // streams that take the sheet
 	Bytes   int // the frames' size, for one stream
 	Sheet   int // the whole sheet's size
 }
@@ -152,8 +161,19 @@ func (p Published) Kind() string {
 	}
 }
 
-// Publish takes a run's sheet and sends each stream what it changed. A sheet
-// that changed nothing sends nothing.
+// count is how many streams' topics take something; h.mu held.
+func (h *Hub) count(takes func(Topics) bool) int {
+	n := 0
+	for st := range h.streams {
+		if takes(st.topics) {
+			n++
+		}
+	}
+	return n
+}
+
+// Publish takes a run's sheet and sends each stream that takes it what it
+// changed. A sheet that changed nothing sends nothing.
 func (h *Hub) Publish(s *dataplatform.LiveSheet) Published {
 	whole, _ := json.Marshal(s)
 	h.mu.Lock()
@@ -161,7 +181,7 @@ func (h *Hub) Publish(s *dataplatform.LiveSheet) Published {
 	change := Diff(h.sheet, s)
 	h.sheet, h.snapshot, h.received = s, whole, h.now()
 	h.published++
-	out := Published{Change: change, Streams: len(h.streams), Sheet: len(whole)}
+	out := Published{Change: change, Streams: h.count(Topics.sheet), Sheet: len(whole)}
 	if change.Empty() {
 		return out
 	}
@@ -189,7 +209,7 @@ func (h *Hub) Publish(s *dataplatform.LiveSheet) Published {
 	}
 	for _, f := range frames {
 		out.Bytes += len(f)
-		h.send(f)
+		h.send(f, Topics.sheet)
 	}
 	return out
 }
@@ -210,6 +230,7 @@ type Status struct {
 	Streams   int          `json:"streams"`
 	Addresses int          `json:"addresses"`
 	Published uint64       `json:"published"`
+	Plays     uint64       `json:"plays"` // changes to a game's plays taken
 	Dropped   uint64       `json:"dropped"`
 	Sheet     *SheetStatus `json:"sheet"`
 }
@@ -227,7 +248,7 @@ type SheetStatus struct {
 func (h *Hub) Status() Status {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	st := Status{Streams: len(h.streams), Addresses: len(h.perAddr), Published: h.published, Dropped: h.dropped}
+	st := Status{Streams: len(h.streams), Addresses: len(h.perAddr), Published: h.published, Plays: h.plays, Dropped: h.dropped}
 	if h.sheet != nil {
 		st.Sheet = &SheetStatus{
 			GameDate: h.sheet.GameDate, WrittenAt: h.sheet.WrittenAt, ReceivedAt: h.received,

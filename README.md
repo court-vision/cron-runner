@@ -7,7 +7,7 @@ Four Railway services build from here. Each runs one binary, and the binary, its
 | Service | Folder | Dockerfile | What it does |
 |---|---|---|---|
 | `clock` | `cmd/clock` | `Dockerfile.clock` | The clocks for outside sources and the events listener: starts every scheduled and event job. Most of this README. |
-| `live-wire` | `cmd/live-wire` | `Dockerfile.live-wire` | Streams live stats to open browsers. See **The live wire**. |
+| `live-wire` | `cmd/live-wire` | `Dockerfile.live-wire` | Streams live stats and plays to open browsers. See **The live wire**. |
 | `flows` | `cmd/flows` | `Dockerfile.flows` | The durable flows Restate runs: a team's pickups, lanes and asks, and the game nights. See **Durable flows on Restate**. |
 | `restate` | `restate` | `Dockerfile.restate` | Restate's server: the pinned image, its settings and its key maker. |
 
@@ -52,6 +52,7 @@ gofer/
 ├── internal/
 │   ├── config/config.go       # The clock's env var loading and validation (global settings only)
 │   ├── jobs/registry.go       # THE job table — one JobDef per scheduled job
+│   ├── jobs/plays.go          # Reads the plays of the games a live-stats answer says are due, beside that job
 │   ├── scheduler/scheduler.go # gocron wrapper: UTC, singleton mode, per-job timeout, run history, event runs (RunEvents)
 │   ├── events/                # The events listener: LISTEN cv_events, ops.events reads, due timers, catch-up, 10-min backstop
 │   ├── task/                  # Task interface + TriggerTask (fire-and-forget POST) and PollTask (start job, poll to completion)
@@ -60,7 +61,7 @@ gofer/
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
 │   ├── ingress/               # Sends signed messages to the flows' objects: the client, and what the clock says of the night
-│   ├── wire/                  # The live wire: sheet diffs, the stream hub and server, and the clock's forwarder
+│   ├── wire/                  # The live wire: sheet diffs, topics, the stream hub and server, and the clock's forwarder
 │   ├── flows/                 # The durable flows Restate runs (pickups, stream lanes, asks, game nights), their steps' clients, registration
 │   └── logger/logger.go       # zerolog setup (JSON or console)
 ├── Dockerfile.clock           # One per service (Railway: RAILWAY_DOCKERFILE_PATH)
@@ -81,7 +82,7 @@ All schedules are evaluated in **UTC** (`gocron.WithLocation(time.UTC)`). NBA ga
 | Job | UTC schedule | Eastern equivalent | Endpoint (`POST`) | Data-platform gate |
 |---|---|---|---|---|
 | `pre-game` | events `pre_game.due`, `schedule.changed` only (due events) | at each team's own pre-game time; and when the schedule changes | `/v1/internal/pipelines/pre-game` | No clock: each team with daily actions at Act or lineup alerts on holds its next pre-game time as a due event (`pre_game.due`, keys: `teams`), set by the endpoint's look at the team: its daily actions window opening (150 min before the first tip), its lineup alert's (its own minutes before the tip, until 15 min before it), a retry 15 min after a failed run while the window lasts, else the next game day's first window. The endpoint runs what is due on each team named, daily actions before the lineup alert, and answers when done (its request gets 4 minutes); at most 8 teams a call. A settings change or a team added sets the team due at once (backend migration 0073). A change to the schedule, or a `pre_game.due` naming no team, looks at every team and only sets times. Per-day dedup in `usr.notification_log` as before; a call with no body (by hand) still runs the old gated sweep. Until 2026-12 a clock asked every 15 min 13:00–01:45 UTC: 49 of 52 calls a day did nothing. |
-| `live-stats` | `*/5 * 16-23,0-7 * * *` (6-field) | every 5 s while a game is on, every 15 s otherwise, noon–3:59 AM EDT (11:00 AM–2:59 AM EST) | `/v1/internal/pipelines/live-stats` | No-op unless games today and within 15 min of the first tip, and once every game is final and stored; runs in milliseconds then, and answers `data.quiet: true`. After a quiet answer the job rests: its ticks are passed over (not called, reported or logged) until 15 s after that run started, so it asks every 5 s only while games are on. Falls back to the live scoreboard for playoff dates missing from `nba.games`. |
+| `live-stats` | `*/5 * 16-23,0-7 * * *` (6-field) | every 5 s while a game is on, every 15 s otherwise, noon–3:59 AM EDT (11:00 AM–2:59 AM EST) | `/v1/internal/pipelines/live-stats` | No-op unless games today and within 15 min of the first tip, and once every game is final and stored; runs in milliseconds then, and answers `data.quiet: true`. After a quiet answer the job rests: its ticks are passed over (not called, reported or logged) until 15 s after that run started, so it asks every 5 s only while games are on. Falls back to the live scoreboard for playoff dates missing from `nba.games`. Its answer names the games whose plays are due (`data.plays_due`), which the clock then asks for on their own; see **Plays** under **The live wire**. |
 | `post-game` | events `slate.final`, `post_game.due` only | when live stats has every game of the night final and stored; then at each time the endpoint sets | `/v1/internal/pipelines/post-game` | No clock. Live stats records `slate.final` (keys: `dates`) on the run that leaves the night's last game final and stored, and each look the endpoint takes sets its next one as a due event (`post_game.due`, keys: `dates`): a pipeline waiting on ESPN's scoring period (2:30 AM CST fallback) or the 2 AM CST gate, a retry 15 min after a failure, the window's close (210 min after it opens 150 min past the latest tip), and at the close a fallback look for the next game night in case live stats never calls it. Per-pipeline dedup counts from the night's last tip. A night whose pipelines have all run is closed then and its due look cancelled. Needs `DATABASE_URL` (no clock to fall back on). Until 2026-12 a clock asked every 15 min 02:00–13:45 UTC: 43 of 48 calls a day started nothing. |
 | `schedule-sync` | `0 12 * * 1` | Mondays 8:00 AM EDT (7:00 AM EST) | `/v1/internal/pipelines/game-start-times?source=cdn` | None on the cron side — an idempotent upsert of future `nba.games` rows (tip-off times, moved/postponed games) from the NBA CDN feed. |
 | `playoffs` | event `playoffs.due` only (due event) | 06:00 UTC (2:00 AM EDT) each postseason morning | `/v1/internal/pipelines/playoffs` | No clock: the endpoint sets its own next look (`playoffs.due`, data-platform's `services/calendar_looks.py`): each morning whose night is in the postseason after this season's last regular-season night (75 days), before it the first postseason morning, otherwise again in 30 days. On a postseason morning it upserts `nba.playoff_series` from NBA SeriesStandings and starts the postseason box scores (`game_history`); otherwise it only writes the next look. A failed write of the next look answers `503`, so the event is sent again. Backend migration 0075 set it due once. Until 2026-12 a daily clock all year. |
@@ -187,7 +188,7 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 | `FEATURES_TOKEN` | no | — | Bearer token for the features service; the backend's variable of the same name. |
 | `BACKEND_INTERNAL_URL` | no, but set it | — | Origin of the **backend API**, for `dime-checkins`, `question-retention`, `dime-events` and `late-scratch` (sent `PIPELINE_API_TOKEN`). The data-platform's variable of the same name. Unset: those jobs are not registered, so nothing starts Dime's check-ins. |
 | `RESTATE_INGRESS_URL` | no | — | Restate's ingress (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:8080`). Set: the game nights are the flows' (see **The game nights**), so their seven jobs are not registered, each live-stats answer's `data.night` goes to the night's object, and `engine-rerun` pokes the engine's. Set it only once `flows` serves those objects. Unset: the clock runs those jobs itself. A value that is not a URL stops the clock at startup. |
-| `LIVE_WIRE_URL` | no | — | Origin of the **live wire** (see **The live wire**), on Railway's private network. Each live-stats answer's sheet is sent to `$LIVE_WIRE_URL/v1/sheet`. Unset (or no token): the sheets go nowhere. |
+| `LIVE_WIRE_URL` | no | — | Origin of the **live wire** (see **The live wire**), on Railway's private network. Each live-stats answer's sheet is sent to `$LIVE_WIRE_URL/v1/sheet`, and what each read of the plays changed to `/v1/plays`. Unset (or no token): they go nowhere (the plays are still read, and kept). |
 | `LIVE_WIRE_TOKEN` | no | — | Bearer token for the live wire; a reference to the wire's variable of the same name. |
 | `MAX_RETRIES` | no | `3` | Retries per trigger on network errors, `429`, and `5xx`. |
 | `INITIAL_BACKOFF` | no | `2s` | First retry delay. |
@@ -330,39 +331,53 @@ The `clock` service, built from `Dockerfile.clock` (`RAILWAY_DOCKERFILE_PATH`), 
 
 ## The live wire
 
-The live wire streams live stats to the browsers that have the app open, as server-sent events. It is its own binary (`cmd/live-wire`, code in `internal/wire`) and Railway service, so the clock never holds browser connections.
+The live wire streams live stats and plays to the browsers that have the app open, as server-sent events. It is a small pub/sub: the clock publishes, a stream subscribes to topics, and the wire sends each event to the streams that take it. It is its own binary (`cmd/live-wire`, code in `internal/wire`) and Railway service, so the clock never holds browser connections.
 
 ```
  live-stats tick (5 s)  ──► data-platform run ──answer carries the sheet──► clock
                                                                               │ POST /v1/sheet (private network, token)
                                                                               ▼
                                          browsers ◄── GET /v1/live/stream ── live wire (holds the night's last sheet)
+                                                                              ▲
+                                                                              │ POST /v1/plays
+ its answer names the games due ──► data-platform reads their plays ──what changed──► clock
 ```
 
 The sheet is the data-platform's, and so are its types: they come from that service's contract in [typestry](https://github.com/court-vision/typestry), in Go here and in TypeScript in the browser. A field the data-platform adds goes out once the clock and the wire run a build that knows it.
 
 The writer's own answer is the push: the data-platform answers each live run with the night as the run left it (every game's newest score snapshot, every player's line), the clock hands that sheet to the wire after the run (`TriggerTask.Then`; the job never waits for the wire, and a newer sheet replaces one not yet sent), and the wire sends every open stream what changed. Nothing watches a table, and the wire polls nothing.
 
-A stream (`GET /v1/live/stream`, public, read only: the same data `GET /v1/live/players/today` serves) gets:
+A stream (`GET /v1/live/stream?topics=`, public, read only: the same data the API serves) asks for one or more topics, comma separated:
+
+| Topic | Events |
+|---|---|
+| `sheet` (also when none is named) | `snapshot`, `lines`, `final` |
+| `plays` | `plays`, for every game |
+| `plays:<game id>` | `plays`, for that game |
+
+and gets:
 
 | Event | When | Data |
 |---|---|---|
 | `snapshot` | on connect, and when the night changes (a new date, or a game or line gone) | the whole sheet: `game_date`, `written_at`, `games`, `lines` |
 | `lines` | after a run that changed something | the same shape, only the games and lines that changed (whole) |
 | `final` | a game whose status went to 3 on that run | the same shape, only that game |
+| `plays` | after a read of a game's plays that found something new | one game's change (`PlaysChange`): `game_id`, `game_date`, `rev`, `final`, `plays` (new or corrected, whole), `gone` (the ones the NBA took back) |
 
-plus `retry: 2000` when it opens, a `: ping` comment every 20 s, and an end after about 10 minutes (Railway closes a request at 15), after which the browser reconnects on its own and starts again from a snapshot. Only the app's pages may open one (`LIVE_WIRE_ORIGINS`); a request with no `Origin` is served. A stream that falls 16 events behind is cut, and one address holds at most 8 streams.
+plus `retry: 2000` when it opens, a `: ping` comment every 20 s, and an end after about 10 minutes (Railway closes a request at 15), after which the browser reconnects on its own. A stream on the sheet starts again from a snapshot; one on plays gets none, and reads its games from the API again. Only the app's pages may open one (`LIVE_WIRE_ORIGINS`); a request with no `Origin` is served. A stream that falls 64 events behind is cut, and one address holds at most 8 streams. Nothing here needs a browser: `curl -N "$WIRE/v1/live/stream?topics=plays"` follows every game from a terminal.
+
+**Plays.** A live-stats answer names the games whose plays are due (`data.plays_due`: those in play, and those just over until they have been read to the end). The clock's plays reader (`internal/jobs/plays.go`) then asks the data-platform for them (`POST /v1/internal/live-plays`), beside the 5 s tick rather than in it, so a slow read of the plays holds up no stat line: one call at a time, and an ask that waits is replaced by the next one, which names every game still due. No game on, no call. Its runs are reported as `live-plays`. The answer is only what changed, each game under its next revision (`rev`), and goes to the wire in order. The wire keeps no plays: a subscriber reads the game from the API once (`GET /v1/games/{date}/{game_id}/plays`), lays each change over it by `play_id`, and reads it again when a `rev` was skipped and each time its stream comes up. No later event shows that a game's last change was missed, so the app also reads a game that has gone a minute without a push, until it has the end. The clock sends a change the wire did not get again, with the next plays or the next live run.
 
 | Wire variable | Default | Description |
 |---|---|---|
-| `LIVE_WIRE_TOKEN` | required | What the clock sends with each sheet. |
+| `LIVE_WIRE_TOKEN` | required | What the clock sends with each sheet and each batch of plays. |
 | `PORT` | `8083` | Railway injects it. |
 | `LIVE_WIRE_ORIGINS` | `https://www.courtvision.dev,https://courtvision.dev,http://localhost:3000` | Pages allowed to open a stream. |
 | `LIVE_WIRE_MAX_STREAMS` / `LIVE_WIRE_MAX_PER_ADDR` | `2000` / `8` | Caps (503 / 429 past them, with `Retry-After`). |
-| `LIVE_WIRE_BUFFER` | `16` | Events a stream may fall behind before it is cut. |
+| `LIVE_WIRE_BUFFER` | `64` | Events a stream may fall behind before it is cut. |
 | `LIVE_WIRE_HEARTBEAT` / `LIVE_WIRE_STREAM_LIFE` | `20s` / `10m` | |
 
-The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival). The clock logs `live_wire_forward_failed` when a sheet does not get through, and `live_wire_answer_unread` when an answer can't be read.
+The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival) and one `wire_plays_published` per batch of plays (`changes`, `plays`, `sent`, `bytes`). The clock logs `live_wire_forward_failed` when a sheet or the plays (`what`) do not get through, and `live_wire_answer_unread` when an answer can't be read.
 
 Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.live-wire`, `LIVE_WIRE_TOKEN` set, a public domain; on the clock's service, `LIVE_WIRE_URL` (the wire's private URL, `http://<service>.railway.internal:<port>`) and `LIVE_WIRE_TOKEN` (a reference to the wire's). Run it locally with `LIVE_WIRE_TOKEN=dev go run ./cmd/live-wire`.
 
