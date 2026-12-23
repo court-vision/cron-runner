@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,15 @@ import (
 )
 
 func text(s string) *string { return &s }
+
+// held is what an answer waits for (after), and what lets it go: the test, or its end, so
+// that one that fails before it gets there leaves no answer waiting.
+func held(t *testing.T) (until chan struct{}, letGo func()) {
+	until = make(chan struct{})
+	letGo = sync.OnceFunc(func() { close(until) })
+	t.Cleanup(letGo)
+	return until, letGo
+}
 
 // tick sends a source its beat, as the clock does.
 func tick(t *testing.T, source string) time.Time {
@@ -55,7 +65,7 @@ func sourceEndToEnd(t *testing.T, platform *fakeBackend) {
 	asked := func() int { return len(platform.askedOf(path)) }
 
 	t.Run("beats behind a long look are one look, and the mark is kept until an answer moves it", func(t *testing.T) {
-		until := make(chan struct{})
+		until, answer := held(t)
 		platform.answers(path,
 			after{until, dataplatform.LookAnswer{Did: "read the injury report", Mark: text("m1")}},
 			http.StatusBadGateway,
@@ -70,7 +80,7 @@ func sourceEndToEnd(t *testing.T, platform *fakeBackend) {
 		if asked() != 1 {
 			t.Fatalf("%d looks at once", asked())
 		}
-		close(until)
+		answer()
 		waitUntil(t, "the look after it, and its retry", func() bool { return asked() == 3 })
 		waitUntil(t, "nothing timed", func() bool { s := state(); return s["timer"] == "" && s["mark"] == `"m1"` })
 		time.Sleep(2 * time.Second) // four beats, one look (and the retry of the one that failed)
@@ -145,7 +155,7 @@ func lateScratchEndToEnd(t *testing.T, platform, fake *fakeBackend) {
 	asked := func() int { return len(fake.askedOf(path)) }
 	cleared := func() bool { return len(stateOf(t, LateScratchObject, key)) == 0 }
 
-	until := make(chan struct{})
+	until, answer := held(t)
 	out, back := change(dataplatform.VerdictOut, time.Second), change(dataplatform.VerdictAvailable, 2*time.Second)
 	older := change(dataplatform.VerdictDoubtful, 0)
 	platform.answers(source, found(out), found(back, older, back))
@@ -160,7 +170,7 @@ func lateScratchEndToEnd(t *testing.T, platform, fake *fakeBackend) {
 	tick(t, ingress.SourceNews) // he is back, while the backend is still at it
 	waitUntil(t, "the second look", func() bool { return len(platform.askedOf(source)) == 2 })
 	time.Sleep(500 * time.Millisecond)
-	close(until)
+	answer()
 	waitUntil(t, "the newest answered", func() bool { return asked() == 4 && cleared() })
 
 	var got []string
@@ -194,7 +204,7 @@ func teamEndToEnd(t *testing.T, platform, fake *fakeBackend) {
 	heard := func(verdicts []dataplatform.VerdictKey, news ...dataplatform.NewsItemID) dataplatform.LookAnswer {
 		return dataplatform.LookAnswer{Did: "stored", Heard: []dataplatform.Heard{{TeamID: dataplatform.TeamID(team), Verdicts: verdicts, News: news}}}
 	}
-	until := make(chan struct{})
+	until, answer := held(t)
 	platform.answers(source, heard([]dataplatform.VerdictKey{verdict(1)}, 11),
 		heard([]dataplatform.VerdictKey{verdict(1), verdict(2)}, 12), heard(nil, 12, 13))
 	fake.answers(path,
@@ -210,7 +220,7 @@ func teamEndToEnd(t *testing.T, platform, fake *fakeBackend) {
 		waitUntil(t, "the source read", func() bool { return len(platform.askedOf(source)) == n+2 })
 	}
 	time.Sleep(500 * time.Millisecond)
-	close(until)
+	answer()
 	waitUntil(t, "a look with what came during the first, and its retry", func() bool { return asked() == 3 })
 	waitUntil(t, "nothing left unsaid, and the next look timed", func() bool { s := state(); return s["heard"] == "" && dueIn(s) > 50*time.Minute })
 
@@ -350,13 +360,25 @@ func dayTurnEndToEnd(t *testing.T, platform, fake *fakeBackend) {
 	}
 }
 
+// leavePreGameTimed has pre-game hold a timer that comes due once the sources have gone back.
+func leavePreGameTimed(t *testing.T, platform *fakeBackend) {
+	preGame := dataplatform.LookAtCalendarPath(preGameJob)
+	platform.answers(preGame, dataplatform.LookAnswer{Did: "nothing due", DueAt: soon(4 * time.Second), Mark: text("{}")})
+	callOn[backend.Told](t, backend.CalendarObject, preGameJob, backend.CalendarLookCommand, backend.Look{Why: "a test"}, "")
+	waitUntil(t, "pre-game timed", func() bool {
+		s := stateOf(t, backend.CalendarObject, preGameJob)
+		return s["mark"] == `"{}"` && s["timer"] != "" && dueIn(s) < 10*time.Second
+	})
+	platform.answers(preGame, dataplatform.LookAnswer{Did: "nothing"})
+}
+
 // withoutSources runs against a build with the game nights alone, as before the move and
-// after a way back: times for what it doesn't serve come from everywhere, and go nowhere.
+// after a way back: times for what it doesn't serve come from everywhere, and go nowhere,
+// as the one pre-game still holds does (leavePreGameTimed).
 func withoutSources(t *testing.T, platform, fake *fakeBackend) {
 	key, _ := teamID()
 	pickup, user := newID(), newID()
 	preGame := dataplatform.LookAtCalendarPath(preGameJob)
-	platform.answers(preGame, dataplatform.LookAnswer{Did: "nothing"})
 	now := time.Now().UTC()
 	fake.answers(backend.SaveSettingsPath(user), backend.SettingsAnswer{Outcome: backend.SettingsOutcomeSaved, Timed: []backend.Timer{
 		{Object: backend.TimedObjectTeam, Key: key, DueAt: now}, {Object: backend.TimedObjectCalendar, Key: preGameJob, DueAt: now}}})
@@ -375,6 +397,7 @@ func withoutSources(t *testing.T, platform, fake *fakeBackend) {
 		t.Fatal(err)
 	}
 	waitUntil(t, "the pickup made", func() bool { return fake.status(pickup) == "executed" })
+	waitUntil(t, "pre-game's timer let go", func() bool { return len(stateOf(t, backend.CalendarObject, preGameJob)) == 0 })
 	time.Sleep(time.Second)
 	if len(platform.askedOf(preGame)) != 0 || len(stateOf(t, backend.TeamObject, key)) != 0 {
 		t.Fatalf("pre-game was looked at %d times, the team holds %v", len(platform.askedOf(preGame)), stateOf(t, backend.TeamObject, key))

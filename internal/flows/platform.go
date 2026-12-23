@@ -55,7 +55,7 @@ var sourceRuns = map[string]struct {
 // LookAtSource reads an outside source, if one of its feeds is due, and passes on what has changed.
 func (d *DataPlatform) LookAtSource(ctx context.Context, source string, look dataplatform.Look) (dataplatform.LookAnswer, error) {
 	run := sourceRuns[source]
-	return post[dataplatform.LookAnswer](ctx, d.as(run.job), run.limit, dataplatform.LookAtSourcePath(source), look)
+	return post[dataplatform.LookAnswer](ctx, d.onTheClock(run.job), run.limit, dataplatform.LookAtSourcePath(source), look)
 }
 
 // LookAtUnreadNews has the model read the news it hasn't.

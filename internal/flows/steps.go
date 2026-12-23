@@ -45,6 +45,7 @@ type client struct {
 
 	reports *reporter.Reporter // nil: calls aren't reported
 	job     string             // the job a call is reported as ("": it isn't)
+	clocks  bool               // the call is what a clock's beat asked for, so its report pings the heartbeat
 }
 
 func newClient(baseURL, token string, reports *reporter.Reporter) client {
@@ -57,6 +58,14 @@ func newClient(baseURL, token string, reports *reporter.Reporter) client {
 // aren't journaled, so a replay, which makes no call, reports nothing.
 func (c client) as(job string) client {
 	c.job = job
+	return c
+}
+
+// onTheClock is as for a job that a clock's beat sets off. The clock only hands it over, so
+// the outside monitor hears that it is done from here (Config.HeartbeatURL).
+func (c client) onTheClock(job string) client {
+	c = c.as(job)
+	c.clocks = true
 	return c
 }
 
@@ -144,7 +153,7 @@ func (c client) report(start time.Time, status int, raw []byte, err error) {
 		text := err.Error()
 		result, said = "failure", &text
 	}
-	c.reports.Report(c.job, start, end, end.Sub(start).Milliseconds(), result, code, 1, said, string(raw), false)
+	c.reports.Report(c.job, start, end, end.Sub(start).Milliseconds(), result, code, 1, said, string(raw), c.clocks)
 }
 
 // Backend is the backend's step routes, with the pipeline token.

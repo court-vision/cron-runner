@@ -158,6 +158,7 @@ func TestEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		leavePreGameTimed(t, platform)
 		srv.Close()
 		srv = HTTPServer(flowsAddr, handler)
 		go func() { _ = srv.ListenAndServe() }()

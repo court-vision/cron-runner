@@ -75,7 +75,7 @@ func gameNightsEndToEnd(t *testing.T, platform, engine *fakeBackend) {
 	})
 
 	t.Run("an engine run an operator cancels is marked stopped", func(t *testing.T) {
-		until := make(chan struct{})
+		until, answer := held(t)
 		engine.answers(rerunPath, newPrices, unmoved)
 		platform.answers(dataplatform.KeepNightPricesPath(), after{until, http.StatusServiceUnavailable})
 		pokeIt("verdict.changed")
@@ -84,7 +84,7 @@ func gameNightsEndToEnd(t *testing.T, platform, engine *fakeBackend) {
 		waitUntil(t, "the prices being kept", func() bool { return kept() == 1 })
 		cancelInvocation(t, timer)
 		time.Sleep(time.Second) // the cancel reaches the run before its call answers
-		close(until)
+		answer()
 		waitUntil(t, "the run marked stopped", func() bool { return engineState()["stopped"] == "true" })
 		pokeIt("by hand")
 		waitUntil(t, "the next poke's run", func() bool { return runs() == 2 && len(engineState()) == 0 })

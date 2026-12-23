@@ -1,6 +1,7 @@
 package flows
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -227,6 +230,61 @@ func TestAnAnswerThatCantBeReadIsAFailedRun(t *testing.T) {
 	waitUntil(t, "the reports", func() bool { return len(reported(t, platform)) == len(want) })
 	if got := reported(t, platform); !maps.Equal(got, want) {
 		t.Fatalf("reported %v, want %v", got, want)
+	}
+}
+
+// monitored answers for the outside monitor's host, and passes everything else on.
+type monitored struct {
+	pings atomic.Int32
+	next  http.RoundTripper
+}
+
+func (m *monitored) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host != "uptime.test" {
+		return m.next.RoundTrip(r)
+	}
+	m.pings.Add(1)
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: http.Header{}, Request: r}, nil
+}
+
+// The outside monitor hears of a source that was read, once the data platform has the
+// report of it: the clock's beat is behind it. A read that failed, and work that no beat
+// asked for, are reported and no more.
+func TestASourceThatWasReadPingsTheHeartbeat(t *testing.T) {
+	monitor := &monitored{next: http.DefaultTransport}
+	http.DefaultTransport = monitor
+	t.Cleanup(func() { http.DefaultTransport = monitor.next })
+	platform := newFakeBackend("tok")
+	srv := httptest.NewServer(platform)
+	defer srv.Close()
+	cfg := Config{BackendURL: srv.URL, Token: "tok", DataPlatformURL: srv.URL, FeaturesURL: srv.URL, FeaturesToken: "tok", Sources: true,
+		HeartbeatURL: "https://uptime.test/ping/secret"}
+	platform.answers(jobRuns, struct{}{})
+	platform.answers(dataplatform.LookAtNightPath("2026-12-22"), dataplatform.LookAnswer{Did: "stored the game logs"})
+	news, availability := dataplatform.LookAtSourcePath(ingress.SourceNews), dataplatform.LookAtSourcePath(ingress.SourceAvailability)
+	platform.answers(news, http.StatusBadGateway)
+	platform.answers(availability, dataplatform.LookAnswer{Did: "nothing due"})
+	runs := func() int { return len(platform.askedOf(jobRuns)) }
+
+	services := Connect(cfg, zerolog.Nop())
+	_, _ = services.DataPlatform.LookAtNight(t.Context(), "2026-12-22", dataplatform.Look{})
+	_, _ = services.DataPlatform.LookAtSource(t.Context(), ingress.SourceNews, dataplatform.Look{})
+	waitUntil(t, "both reported", func() bool { return runs() == 2 })
+	time.Sleep(50 * time.Millisecond)
+	if n := monitor.pings.Load(); n != 0 {
+		t.Fatalf("%d pings, want none", n)
+	}
+	_, _ = services.DataPlatform.LookAtSource(t.Context(), ingress.SourceAvailability, dataplatform.Look{})
+	waitUntil(t, "the monitor pinged", func() bool { return monitor.pings.Load() == 1 })
+
+	var logs bytes.Buffer
+	cfg.HeartbeatURL = "http://uptime.test/ping/secret" // the URL is a credential
+	services = Connect(cfg, zerolog.New(&logs))
+	_, _ = services.DataPlatform.LookAtSource(t.Context(), ingress.SourceAvailability, dataplatform.Look{})
+	waitUntil(t, "that one reported", func() bool { return runs() == 4 })
+	time.Sleep(50 * time.Millisecond)
+	if n := monitor.pings.Load(); n != 1 || !strings.Contains(logs.String(), "heartbeat_off") || strings.Contains(logs.String(), "secret") {
+		t.Fatalf("%d pings, log %q", n, logs.String())
 	}
 }
 

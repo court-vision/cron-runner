@@ -32,9 +32,13 @@ type Config struct {
 	// SOURCES_IN_FLOWS: true once the outside sources and what follows from them are the
 	// flows' (Source, NewsReader, LateScratch, Team, the calendar's pre-game), which needs
 	// the game nights. The clock's variable of that name goes with it, after this one.
-	Sources  bool
-	LogLevel string
-	LogJSON  bool
+	Sources bool
+	// HEARTBEAT_URL: an outside monitor's, pinged once the data platform has the report of a
+	// source that was read (reporter.SetHeartbeat). The clock's own is pinged by the jobs it
+	// still runs itself.
+	HeartbeatURL string
+	LogLevel     string
+	LogJSON      bool
 }
 
 // LoadConfig reads the settings with getenv (os.Getenv in main).
@@ -51,6 +55,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		DataPlatformURL: getenv("DATA_PLATFORM_URL"),
 		FeaturesURL:     getenv("FEATURES_SERVER_ENDPOINT"),
 		FeaturesToken:   getenv("FEATURES_TOKEN"),
+		HeartbeatURL:    getenv("HEARTBEAT_URL"),
 	}
 	keys := strings.TrimSpace(getenv("RESTATE_IDENTITY_KEYS"))
 	if strings.EqualFold(keys, "off") {

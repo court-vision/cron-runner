@@ -37,6 +37,12 @@ func Connect(cfg Config, log zerolog.Logger) Services {
 	var reports *reporter.Reporter
 	if cfg.DataPlatformURL != "" {
 		reports = reporter.New(strings.TrimRight(cfg.DataPlatformURL, "/"), cfg.Token, log)
+		if cfg.HeartbeatURL != "" {
+			if err := reports.SetHeartbeat(cfg.HeartbeatURL); err != nil {
+				// As on the clock: the monitor then hears nothing, and says so
+				log.Error().Str("event", "heartbeat_off").Err(err).Msg("HEARTBEAT_URL refused: the heartbeat is off")
+			}
+		}
 	}
 	s := Services{Backend: NewBackend(cfg.BackendURL, cfg.Token, reports), Sources: cfg.Sources}
 	if cfg.GameNights() {

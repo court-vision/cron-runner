@@ -19,10 +19,10 @@ import (
 // its job of the calendar), the data platform's under game-nights (nights, mornings
 // and the calendar).
 //
-// The service asks for it each time it starts, and the calendar once each day has
-// turned. So a pickup, lane or ask stored some other way (by a hand-made change to its
-// row), whose word was lost, or lost with Restate's storage is timed again within a day,
-// and at once by calling Timers/rows/restore in Restate's UI. It may be called by
+// The service asks for it each time it starts, and the calendar, where it is served, once
+// each day has turned. So a pickup, lane or ask stored some other way (by a hand-made
+// change to its row), whose word was lost, or lost with Restate's storage is timed again
+// within a day, and at once by calling Timers/rows/restore in Restate's UI. It may be called by
 // anyone on the private network, unsigned: it only ever makes the timers what the
 // database says they are.
 //

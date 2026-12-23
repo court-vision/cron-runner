@@ -185,7 +185,7 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 |---|---|---|---|
 | `DATA_PLATFORM_URL` | yes | `https://data.courtvision.dev` | Origin of the **data-platform** (named `BACKEND_URL` until 2026-12). Every job POSTs to `$DATA_PLATFORM_URL/v1/internal/pipelines/*` and reports to `$DATA_PLATFORM_URL/v1/internal/cron/job-runs`. |
 | `PIPELINE_API_TOKEN` | yes | — | Bearer token sent on every request (`Authorization: Bearer <token>`). |
-| `HEARTBEAT_URL` | no | — | An outside uptime monitor's heartbeat URL (Better Stack, Healthchecks): a `GET` after a clock run's success report reaches the data-platform, at most once a minute. Must be `https://` (the URL is the monitor's credential; anything else is logged as an error and the heartbeat stays off), a redirect off https is refused, and logs name only its host. Unset: off. See **Alerting**. |
+| `HEARTBEAT_URL` | no | — | An outside uptime monitor's heartbeat URL (Better Stack, Healthchecks): a `GET` after a clock run's success report reaches the data-platform, at most once a minute. Must be `https://` (the URL is the monitor's credential; anything else is logged as an error and the heartbeat stays off), a redirect off https is refused, and logs name only its host. Unset: off. Once the sources are the flows', `flows` needs it too. See **Alerting**. |
 | `DATABASE_URL` | no | — | Postgres, for the events listener (`LISTEN cv_events`, `ops.events`). On Railway a reference to the Postgres service's private URL. Unset: no events, clocks only. |
 | `FEATURES_SERVER_ENDPOINT` | no | — | Origin of the **features** service (the pricing engine), for `engine-rerun`. The backend's variable of the same name. Unset: that job is not registered. |
 | `FEATURES_TOKEN` | no | — | Bearer token for the features service; the backend's variable of the same name. |
@@ -293,7 +293,7 @@ The clock does not alert on its own and carries no Sentry SDK. Three layers cove
 
 - **Job failures** are alerted by the data-platform, not here. Every run's `RunReport` lands in `nba.cron_job_runs`, and the data-platform's alert notifier fires on a *streak* of consecutive failures per job (thresholds are per job — e.g. nine `live-stats` failures in a row, 45 s at its 5 s tick) and again on recovery. A single failed tick is noise by design, since the next tick retries; that is why the threshold is a streak and why the reporter retries a failed report once. The alerts reach the owners by push (data-platform `OPS_ALERT_USER_IDS`).
 - **A crashed or restart-looping process** is caught by Railway: the project webhook (deploy failed, crashed, out of memory) posts to the data-platform's `/v1/webhooks/railway`, which alerts the owners, and the service's healthcheck path is `/health`.
-- **A hung process, stopped clocks, or a data-platform that can't take the reports** report nothing, so an outside monitor listens for their absence: with `HEARTBEAT_URL` set (a Better Stack or Healthchecks heartbeat), a clock run's success report that reached the data-platform pings it, at most once a minute. Event runs don't ping, so the listener alone can't keep the monitor quiet while the clocks have stopped. A source's beat that the flows took pings it too, since its read is reported from there. Something succeeds every two minutes all day (`availability`), so a monitor set to expect a ping every 5 minutes hears within minutes when they stop.
+- **A hung process, stopped clocks, or a data-platform that can't take the reports** report nothing, so an outside monitor listens for their absence: with `HEARTBEAT_URL` set (a Better Stack or Healthchecks heartbeat), a clock run's success report that reached the data-platform pings it, at most once a minute. Event runs don't ping, so the listener alone can't keep the monitor quiet while the clocks have stopped. Something succeeds every two minutes all day (`availability`), so a monitor set to expect a ping every 5 minutes hears within minutes when they stop. Once the sources are the flows', that ping comes from `flows`: Restate taking the clock's beat proves nothing about the data-platform, so the read's own success report pings, and `flows` needs `HEARTBEAT_URL` too. The same URL on both services will do. On a game night `live-stats` pings from the clock as well, so a monitor of its own for each also tells when only the flows went quiet.
 
 For a manual look, `GET /health` says which commit is running and `GET /status` shows every job's last result, last error and next fire time. Every trigger logs a `correlation_id` that the data-platform echoes on its `http_request` line (see Logging), so a failed run can be followed into the request it made.
 
@@ -446,10 +446,10 @@ or nothing at all) is written by the backend itself.
 calls `Timers/rows/restore`: the backend lists every pending pickup, active lane and waiting ask with its
 time (`/v1/internal/flows/timers`), and each object is sent its own, which it keeps unless it already holds
 one as soon. `Timers/game-nights/restore` does the same with the data platform's list (its route of the same
-path): every night, morning and calendar job that has a time. Both are read again each day once the day has turned. So a
-row stored outside the flows, moved by hand, whose word was lost, or lost with Restate's storage is timed again
-within a day, and at once by calling `Timers` /
-`rows` (or `game-nights`) / `restore` in Restate's UI.
+path): every night, morning and calendar job that has a time. Both are read again each day once the day has turned,
+by the calendar's `day-turn`, so only where the game nights are served. There, a row stored outside the flows, moved
+by hand, whose word was lost, or lost with Restate's storage is timed again within a day; without the game nights,
+at the next start of the service. Calling `Timers` / `rows` (or `game-nights`) / `restore` in Restate's UI does it at once.
 
 **When this service is down**, Restate keeps what comes due and tries again until it is back, at most 30
 seconds apart (`persistent` in [`objects.go`](internal/flows/objects.go)). Restate's own rule would give up
@@ -469,6 +469,7 @@ lists it, the process exits with an error and Railway starts it again.
 | `FEATURES_SERVER_ENDPOINT` | — | The features service's private URL (the pricing engine), as the backend has it. |
 | `FEATURES_TOKEN` | — | Its bearer, as the backend has it. |
 | `SOURCES_IN_FLOWS` | `false` | `true`: `Source`, `NewsReader`, `LateScratch` and `Team` are served, and the calendar's `pre-game`. Needs the game nights (the service doesn't start otherwise). |
+| `HEARTBEAT_URL` | — | The outside monitor's, as on the clock: a `GET` after the success report of a source's read reaches the data platform, at most once a minute (see **Alerting**). |
 | `RESTATE_ADMIN_URL` | — | Restate's admin API (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:9070`). Unset: no registration. |
 | `RESTATE_INGRESS_URL` | the admin API's host, port 8080 | Restate's ingress, where it asks for the timers to be restored. |
 | `FLOWS_SELF_URL` | `http://$RAILWAY_PRIVATE_DOMAIN:$PORT` | This service, as Restate reaches it. |
@@ -504,7 +505,8 @@ every service in the project. So the checks are ours:
 An operator who cancels a running `fire` in Restate's UI stops that object's only timer: it
 shows `stopped: true` and no `due_at`, and the rows stay as they are in the backend. A cancel or any other
 command from the desk still works on it. Its timer comes back when `Timers/rows/restore` is called, which
-the next deploy of this service and the next turn of the day do by themselves, so to call a pickup off, cancel it on the desk.
+the next deploy of this service does by itself, and so does the next turn of the day where the game nights are
+served (`Calendar/day-turn`), so to call a pickup off, cancel it on the desk.
 
 Deploys: an invocation can outlive a deploy (the write retries for up to six hours), and Restate retries it
 at the same address, so it replays its journal on the new build. A change to the order, names or inputs of
@@ -632,7 +634,9 @@ data platform's own words, the object keeps it unread, and only an answer moves 
 2. `clock`: it lets go of the jobs that take events and sends the beats.
 
 In between both run the teams' work, and what one did the other finds done. To go back, unset it on `flows` and then on
-`clock`. The triggers go on writing events meanwhile, so the clock's listener picks up those of the last 24 hours and
+`clock`. A timer that comes due while the four objects aren't served waits in Restate until they are again, and then
+looks once at what is due at that time; `pre-game`, whose object stays, lets go of the one it holds without running
+anything. The triggers go on writing events meanwhile, so the clock's listener picks up those of the last 24 hours and
 every due event left, and finds what the flows did already done. Before the game nights go back (above), this has to: a
 `flows` with the sources and without the game nights doesn't start.
 
