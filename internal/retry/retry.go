@@ -22,7 +22,6 @@ type Config struct {
 type Result struct {
 	Response   *http.Response
 	Attempts   int
-	TotalTime  time.Duration
 	FinalError error
 }
 
@@ -79,7 +78,6 @@ func CalculateBackoff(cfg Config, attempt int, resp *http.Response) time.Duratio
 
 // Do executes an HTTP request with retry logic.
 func Do(ctx context.Context, client *http.Client, req *http.Request, cfg Config, log zerolog.Logger) Result {
-	start := time.Now()
 	var lastResp *http.Response
 	var lastErr error
 	attempts := 0 // requests actually sent; reported even when the loop stops early
@@ -96,7 +94,6 @@ func Do(ctx context.Context, client *http.Client, req *http.Request, cfg Config,
 			case <-ctx.Done():
 				return Result{
 					Attempts:   attempts,
-					TotalTime:  time.Since(start),
 					FinalError: ctx.Err(),
 				}
 			case <-time.After(backoff):
@@ -110,7 +107,7 @@ func Do(ctx context.Context, client *http.Client, req *http.Request, cfg Config,
 		if req.GetBody != nil {
 			fresh, err := req.GetBody()
 			if err != nil {
-				return Result{Attempts: attempts, TotalTime: time.Since(start), FinalError: err}
+				return Result{Attempts: attempts, FinalError: err}
 			}
 			reqCopy.Body = fresh
 		}
@@ -144,9 +141,8 @@ func Do(ctx context.Context, client *http.Client, req *http.Request, cfg Config,
 
 		if !IsRetryable(resp, nil) {
 			return Result{
-				Response:  resp,
-				Attempts:  attempts,
-				TotalTime: time.Since(start),
+				Response: resp,
+				Attempts: attempts,
 			}
 		}
 
@@ -161,7 +157,6 @@ func Do(ctx context.Context, client *http.Client, req *http.Request, cfg Config,
 	return Result{
 		Response:   lastResp,
 		Attempts:   attempts,
-		TotalTime:  time.Since(start),
 		FinalError: lastErr,
 	}
 }

@@ -55,8 +55,8 @@ gofer/
 │   ├── jobs/tick.go           # A beat for an outside source, sent to its flow
 │   ├── jobs/plays.go          # Reads the plays of the games a live-stats answer says are due, beside that job
 │   ├── scheduler/scheduler.go # gocron wrapper: UTC, singleton mode, per-job timeout, run history
-│   ├── task/                  # Task interface + TriggerTask (fire-and-forget POST) and PollTask (start job, poll to completion)
-│   ├── pipeline/client.go     # HTTP client: TriggerEndpoint, PostEndpoint, FetchEndpoint, TriggerAll (+ retries)
+│   ├── task/                  # Task interface + TriggerTask (fire-and-forget POST)
+│   ├── pipeline/client.go     # HTTP client: PostEndpoint (+ retries)
 │   ├── retry/retry.go         # Exponential backoff with Retry-After support
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
@@ -127,9 +127,6 @@ All defined in [`internal/config/config.go`](internal/config/config.go). Duratio
 | `MAX_BACKOFF` | no | `30s` | Ceiling for exponential backoff. |
 | `BACKOFF_FACTOR` | no | `2.0` | Multiplier applied per attempt. |
 | `REQUEST_TIMEOUT` | no | `30s` | Per-request HTTP timeout (independent of the job `Timeout`, which bounds the whole run including retries). |
-| `POLL_INITIAL_INTERVAL` | no | `5s` | `PollTask` only: first status-poll interval. No registered job uses `PollTask` today. |
-| `POLL_MAX_INTERVAL` | no | `30s` | `PollTask` only: poll interval ceiling (grows 1.5x per poll). |
-| `POLL_MAX_WAIT_TIME` | no | `15m` | `PollTask` only: give up waiting for job completion. |
 | `HTTP_PORT` | no | `$PORT`, else `8082` | Port for `/health` and `/status`. Falls back to `PORT` (which Railway injects and points its healthcheck at) before the default, so leave both unset on Railway. |
 | `DRAIN_TIMEOUT` | no | `30s` | On `SIGTERM`/`SIGINT`, how long to wait for in-flight jobs before exiting. |
 | `LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error`. |

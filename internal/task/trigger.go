@@ -3,7 +3,6 @@ package task
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -25,7 +24,7 @@ import (
 type TriggerTask struct {
 	Client   *pipeline.Client
 	Endpoint string // path, plus optional query string, appended to the client's base URL
-	JobName  string // optional; job_name sent in run reports. Defaults to Endpoint's last path segment.
+	JobName  string // the job_name sent in run reports
 	Log      zerolog.Logger
 	Reporter *reporter.Reporter // optional; nil = no push reporting
 	// CheckStatus also fails a 2xx answer whose body says status "error" (a
@@ -63,12 +62,7 @@ func (t *TriggerTask) Resting(now time.Time) bool {
 func (t *TriggerTask) Name() string { return "trigger:" + t.Endpoint }
 
 // ReportName is the job_name sent to the data-platform's /v1/internal/cron/job-runs.
-func (t *TriggerTask) ReportName() string {
-	if t.JobName != "" {
-		return t.JobName
-	}
-	return jobNameFromEndpoint(t.Endpoint)
-}
+func (t *TriggerTask) ReportName() string { return t.JobName }
 
 func (t *TriggerTask) Run(ctx context.Context) error { return t.RunWith(ctx, nil) }
 
@@ -142,21 +136,4 @@ func (t *TriggerTask) RunWith(ctx context.Context, body []byte) error {
 		t.Then(result.ResponseBody)
 	}
 	return nil
-}
-
-// jobNameFromEndpoint extracts a short job name from the endpoint path,
-// ignoring any query string, fragment or trailing slash.
-//
-//	"/v1/internal/pipelines/pre-game"                    → "pre-game"
-//	"/v1/internal/pipelines/game-start-times?source=cdn" → "game-start-times"
-func jobNameFromEndpoint(endpoint string) string {
-	path := endpoint
-	if i := strings.IndexAny(path, "?#"); i >= 0 {
-		path = path[:i]
-	}
-	path = strings.TrimRight(path, "/")
-	if i := strings.LastIndex(path, "/"); i >= 0 {
-		return path[i+1:]
-	}
-	return path
 }
