@@ -32,6 +32,7 @@ const (
 	newsTimeout     = 4 * time.Minute  // a read of the feeds; the news reader's run, a few requests to an outside model
 	scratchTimeout  = 9 * time.Minute  // a late scratch reads, and may write, the board of every team that wants it
 	teamTimeout     = 2 * time.Minute  // a look at a team Dime runs: a check-in is begun, not waited for
+	leagueTimeout   = 2 * time.Minute  // a look at a league: half a second as a rule, unless ESPN keeps us waiting
 )
 
 // client calls one of the services the flows drive: its step routes (POST, at the

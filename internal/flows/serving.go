@@ -12,10 +12,11 @@ import (
 // Serving is which of the flows this service serves, by the settings it was started
 // with. The services that answer the steps don't know that: they give a time to
 // whatever follows from what they did, and one for an object that isn't served here is
-// left out, since the clock still runs that work itself.
+// left out: the clock still runs that work itself, or (a league's) it hasn't begun.
 type Serving struct {
 	GameNights bool // Night, Morning, Calendar and Engine
 	Sources    bool // Source, NewsReader, LateScratch, Team, and the calendar's pre-game
+	Leagues    bool // League
 }
 
 // takes says whether the object is served here, and whether this build has it at all.
@@ -29,6 +30,8 @@ func (s Serving) takes(object, key string) (served, known bool) {
 		return s.GameNights && (key != preGameJob || s.Sources), true
 	case dataplatform.SourceObject, NewsReaderObject, backend.TeamObject:
 		return s.Sources, true
+	case backend.LeagueObject:
+		return s.Leagues, true
 	}
 	return false, false
 }

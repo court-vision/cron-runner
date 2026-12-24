@@ -8,7 +8,7 @@ import (
 	restate "github.com/restatedev/sdk-go"
 )
 
-// looker is what Night, Morning, Calendar, Source and NewsReader share: an object whose
+// looker is what Night, Morning, Calendar, Source, NewsReader and League share: an object whose
 // timer has the data platform look at what is due now, one thing a look. The answer
 // says when the object looks next (now, while there is more, so each thing done is a
 // step of its own) and what follows from it for the other objects (Serving.follow).
@@ -20,6 +20,8 @@ type looker struct {
 	// marks: the object keeps the mark each answer gives it, for the next look. A source's
 	// says how far it has passed on what it stored.
 	marks bool
+	// opens: the object is told until when somebody has it open, and the look hears of it.
+	opens bool
 }
 
 const markKey = "mark" // the data platform's own words, kept unread
@@ -59,7 +61,7 @@ func (l looker) look(ctx restate.ObjectContext, ask dataplatform.Look) (dataplat
 }
 
 // fire is the whole of an object that keeps nothing between looks but its timer and
-// its mark (a morning, a job of the calendar, a source).
+// what the next look is told (a morning, a job of the calendar, a source, a league).
 func (l looker) fire(ctx restate.ObjectContext, _ restate.Void) (restate.Void, error) {
 	_, err := l.run(ctx)
 	return restate.Void{}, err
@@ -76,7 +78,13 @@ func (l looker) run(ctx restate.ObjectContext) (answered bool, err error) {
 			return false, err
 		}
 	}
-	answer, unanswered := l.look(ctx, dataplatform.Look{Mark: mark})
+	ask := dataplatform.Look{Mark: mark}
+	if l.opens {
+		if ask.OpenUntil, err = restate.Get[*time.Time](ctx, openKey); err != nil {
+			return false, err
+		}
+	}
+	answer, unanswered := l.look(ctx, ask)
 	if err := l.timer.next(ctx, answer.DueAt, unanswered); err != nil || unanswered != nil {
 		return false, err // one that wasn't answered is timed again, with the mark as it was
 	}

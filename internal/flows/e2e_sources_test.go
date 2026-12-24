@@ -349,11 +349,18 @@ func dayTurnEndToEnd(t *testing.T, platform, fake *fakeBackend) {
 	nights := func() int { return len(platform.askedOf(dataplatform.ReadTimersPath())) }
 	platform.answers(dataplatform.LookAtCalendarPath(dayTurnJob), http.StatusBadGateway,
 		dataplatform.LookAnswer{Did: "the day turned", DueAt: soon(24 * time.Hour)})
-	platform.answers(dataplatform.ReadTimersPath(), dataplatform.Timers{Timers: []dataplatform.Timer{}})
+	league := newID()
+	platform.answers(dataplatform.LookAtLeaguePath(league), dataplatform.LookAnswer{Did: "version 1", DueAt: soon(time.Hour)})
+	platform.answers(dataplatform.ReadTimersPath(), dataplatform.Timers{Timers: []dataplatform.Timer{
+		{Object: dataplatform.TimedObjectLeague, Key: league, DueAt: time.Now().UTC()}}}, dataplatform.Timers{Timers: []dataplatform.Timer{}})
 	fake.answers(backend.ReadTimersPath(), backend.Timers{Timers: []backend.Timer{{Object: backend.TimedObjectTeam, Key: key, DueAt: *soon(time.Hour)}}})
 	callOn[backend.Told](t, backend.CalendarObject, dayTurnJob, backend.CalendarLookCommand, backend.Look{Why: "a test"}, "")
 	waitUntil(t, "both lists read, twice each", func() bool { return rows() == 2 && nights() == 2 })
 	waitUntil(t, "a team whose word was lost timed", func() bool { return dueIn(stateOf(t, backend.TeamObject, key)) > 50*time.Minute })
+	waitUntil(t, "a league nobody has opened looked at", func() bool { return dueIn(stateOf(t, backend.LeagueObject, league)) > 50*time.Minute })
+	if looks := bodies[dataplatform.Look](t, platform, dataplatform.LookAtLeaguePath(league)); len(looks) != 1 || looks[0].OpenUntil != nil {
+		t.Fatalf("looked with %+v", looks)
+	}
 	time.Sleep(time.Second)
 	if rows() != 2 || nights() != 2 { // and not for the look that failed
 		t.Fatalf("read %d and %d times", rows(), nights())
@@ -372,7 +379,7 @@ func leavePreGameTimed(t *testing.T, platform *fakeBackend) {
 	platform.answers(preGame, dataplatform.LookAnswer{Did: "nothing"})
 }
 
-// withoutSources runs against a build with the game nights alone, as before the move and
+// withoutSources runs against a build with the game nights alone (neither sources nor leagues), as before the move and
 // after a way back: times for what it doesn't serve come from everywhere, and go nowhere,
 // as the one pre-game still holds does (leavePreGameTimed).
 func withoutSources(t *testing.T, platform, fake *fakeBackend) {
@@ -389,17 +396,25 @@ func withoutSources(t *testing.T, platform, fake *fakeBackend) {
 	if told := callOn[backend.Told](t, backend.CalendarObject, preGameJob, backend.CalendarLookCommand, backend.Look{Why: "a team was added"}, ""); told.DueAt != nil {
 		t.Fatalf("told = %+v, of a job the clock runs", told)
 	}
+	league := newID()
+	platform.answers(dataplatform.ReadTimersPath(), dataplatform.Timers{Timers: []dataplatform.Timer{{Object: dataplatform.TimedObjectLeague, Key: league, DueAt: now}}})
 	// What is served is still timed, whatever else is on the list
 	fake.store(pickup, 71, now)
 	fake.answers(backend.ReadTimersPath(), backend.Timers{Timers: []backend.Timer{{Object: backend.TimedObjectTeam, Key: key, DueAt: now},
 		{Object: backend.TimedObjectPickup, Key: pickup, DueAt: now}}})
-	if err := ingress.New(ingressAt, testToken).Send(t.Context(), ingress.Message{Object: TimersObject, Key: rowsKey, Handler: restoreHandler}); err != nil {
-		t.Fatal(err)
+	for _, list := range []string{gameNightsKey, rowsKey} {
+		if err := ingress.New(ingressAt, testToken).Send(t.Context(), ingress.Message{Object: TimersObject, Key: list, Handler: restoreHandler}); err != nil {
+			t.Fatal(err)
+		}
 	}
+	waitUntil(t, "the league's list read", func() bool { return len(platform.askedOf(dataplatform.ReadTimersPath())) > 0 })
 	waitUntil(t, "the pickup made", func() bool { return fake.status(pickup) == "executed" })
 	waitUntil(t, "pre-game's timer let go", func() bool { return len(stateOf(t, backend.CalendarObject, preGameJob)) == 0 })
 	time.Sleep(time.Second)
 	if len(platform.askedOf(preGame)) != 0 || len(stateOf(t, backend.TeamObject, key)) != 0 {
 		t.Fatalf("pre-game was looked at %d times, the team holds %v", len(platform.askedOf(preGame)), stateOf(t, backend.TeamObject, key))
+	}
+	if held := stateOf(t, backend.LeagueObject, league); len(held) != 0 {
+		t.Fatalf("the league holds %v", held)
 	}
 }
