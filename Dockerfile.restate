@@ -25,6 +25,10 @@ FROM docker.io/restatedev/restate:1.8.2
 # - Memory is most of the Railway bill. Restate's defaults assume a machine of its
 #   own (2 GiB of RocksDB alone); these keep one idle node near 125 MB, measured
 #   locally on 1.8.2.
+# - MALLOC_CONF is for Restate's allocator (jemalloc). On its defaults it keeps freed
+#   memory for seconds in several heaps per CPU, and where the machine backs memory with 2 MB
+#   pages it holds much more than it uses. With these, the same node held 138 MB of its
+#   own after 2,000 invocations instead of 234, and answered as fast.
 # - A finished invocation's journal stays readable in the UI for a week.
 ENV RESTATE_BASE_DIR=/restate-data \
     RESTATE_NODE_NAME=court-vision-1 \
@@ -36,6 +40,7 @@ ENV RESTATE_BASE_DIR=/restate-data \
     RESTATE_BIFROST__RECORD_CACHE_MEMORY_SIZE="16 MiB" \
     RESTATE_ADMIN__QUERY_ENGINE__MEMORY_SIZE="64 MiB" \
     RESTATE_WORKER__INVOKER__MEMORY_LIMIT="64 MiB" \
+    MALLOC_CONF="thp:never,narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:0" \
     RESTATE_DEFAULT_JOURNAL_RETENTION="7d" \
     RESTATE_DISABLE_TELEMETRY=true \
     RESTATE_LOG_FORMAT=json
