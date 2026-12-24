@@ -506,13 +506,18 @@ every service in the project. So the checks are ours:
 
 An operator who cancels a running `fire` in Restate's UI stops that object's only timer: it
 shows `stopped: true` and no `due_at`, and the rows stay as they are in the backend. A cancel or any other
-command from the desk still works on it. Its timer comes back when `Timers/rows/restore` is called, which
+command from the desk still works on it. Its timer comes back when `Timers/rows/restore` is called
+(`Timers/game-nights/restore` for a night, a morning, a job of the calendar or a league), which
 the next deploy of this service does by itself, and so does the next turn of the day where the game nights are
 served (`Calendar/day-turn`), so to call a pickup off, cancel it on the desk.
 
 Deploys: an invocation can outlive a deploy (the write retries for up to six hours), and Restate retries it
 at the same address, so it replays its journal on the new build. A change to the order, names or inputs of
 a handler's steps is a new handler under a new name, with the old one kept until nothing in flight uses it.
+A switch (`SOURCES_IN_FLOWS`, `LEAGUES_IN_FLOWS`) decides which of the times in an answer are sent on, so a `fire` that
+the deploy flipping one stops in the few milliseconds between its answer and its sends no longer matches its journal
+either. Restate then shows it failing with RT0016 again and again: kill it there. A list is asked for again as this
+service starts; for any other object, call `restore` as above.
 
 The messages: what a command and a step take and answer, the outcomes, and the names and routes both
 services use are the backend's contract, and the data platform's for the game nights. Their own models are the
@@ -661,7 +666,7 @@ the league open.
 - **Not reported** as runs of a job: an open league is asked about six times a minute. The data platform logs each league
   it can't read.
 - **On and off**: `LEAGUES_IN_FLOWS=true` on `flows`, and nothing on any other service. Off, the times are left out, and the
-  backend, whose word nobody takes, says it once in ten minutes.
+  backend's word is refused (it says it again a minute later).
 
 ## Logging
 

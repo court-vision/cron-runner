@@ -13,7 +13,8 @@ import (
 //
 // open is the backend's word that somebody has the league open, good until the time it
 // gives and said again while they do. The first one has the league looked at now; one
-// that comes while the last still holds only makes it hold longer.
+// that comes while the last still holds only makes it hold longer, unless an operator
+// has cancelled a look since: then nothing is timed, and the word times it again.
 //
 // The look has the data platform ask ESPN whether anything has changed, store what has,
 // and answer with when to ask again: in seconds while the league is open, and otherwise
@@ -55,6 +56,10 @@ func (l League) Open(ctx restate.ObjectContext, said backend.OpenLeague) (backen
 	if err != nil {
 		return backend.Told{}, err
 	}
+	stopped, err := restate.Get[bool](ctx, stoppedKey)
+	if err != nil {
+		return backend.Told{}, err
+	}
 	now, err := restate.Run(ctx, func(restate.RunContext) (time.Time, error) { return time.Now(), nil }, restate.WithName("at"))
 	if err != nil {
 		return backend.Told{}, err
@@ -62,7 +67,7 @@ func (l League) Open(ctx restate.ObjectContext, said backend.OpenLeague) (backen
 	if held == nil || said.Until.After(*held) {
 		restate.Set(ctx, openKey, said.Until)
 	}
-	if held == nil || !held.After(now) {
+	if held == nil || !held.After(now) || stopped {
 		due, err := l.timer().hold(ctx, now)
 		return backend.Told{DueAt: &due}, err
 	}

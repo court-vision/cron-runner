@@ -5,6 +5,7 @@ package flows
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,13 +55,26 @@ func leagueEndToEnd(t *testing.T, platform *fakeBackend) {
 		t.Fatalf("%d looks", n)
 	}
 
+	// A look an operator cancels leaves the league stopped. The next word times it again, though the last still holds
+	key = newID()
+	path = dataplatform.LookAtLeaguePath(key)
+	hang, answer := held(t)
+	platform.answers(path, dataplatform.LookAnswer{Did: "version 1", DueAt: soon(5 * time.Second)}, after{hang, http.StatusServiceUnavailable})
+	open(until)
+	var next string
+	waitUntil(t, "the next look timed", func() bool { s := state(); next = strings.Trim(s["timer"], `"`); return dueIn(s) > time.Second })
+	waitUntil(t, "it running", func() bool { return len(looks()) == 2 })
+	cancelInvocation(t, next)
+	time.Sleep(time.Second) // the cancel reaches the look before its call answers
+	answer()
+	waitUntil(t, "the league stopped", func() bool { return state()["stopped"] == "true" })
+
 	// One there is nothing left to ask about holds nothing
 	platform.answers(path, dataplatform.LookAnswer{Did: "no league of ours this season"})
-	callOn[backend.Told](t, backend.LeagueObject, key, backend.LeagueOpenCommand, backend.OpenLeague{Until: longer.Add(time.Hour)}, "")
-	time.Sleep(500 * time.Millisecond)
-	if n := len(looks()); n != 0 {
-		t.Fatalf("%d looks", n)
+	if told := open(longer); told.DueAt == nil {
+		t.Fatal("a stopped league wasn't timed again")
 	}
+	waitUntil(t, "nothing held", func() bool { return len(looks()) == 1 && len(state()) == 0 })
 
 	raw, _ := json.Marshal(backend.OpenLeague{Until: until})
 	if status, out := sendTo(t, backend.LeagueObject, key, backend.LeagueOpenCommand, raw, "", ""); status != http.StatusUnauthorized {
