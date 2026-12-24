@@ -99,23 +99,25 @@ func TestConfigGameNights(t *testing.T) {
 	}
 }
 
-// The sources come with the game nights or not at all: a service that starts without
-// what they need would leave them to nobody once the clock has let go of them.
-func TestConfigSources(t *testing.T) {
-	base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off",
-		"SOURCES_IN_FLOWS": "true"}
-	if _, err := LoadConfig(env(base)); err == nil {
-		t.Fatal("accepted without the game nights")
-	}
-	base["DATA_PLATFORM_URL"], base["FEATURES_SERVER_ENDPOINT"] = "http://data-platform:8001", "http://features:8080"
-	for raw, want := range map[string]bool{"true": true, "1": true, "false": false, "": false} {
-		base["SOURCES_IN_FLOWS"] = raw
-		if cfg, err := LoadConfig(env(base)); err != nil || cfg.Sources != want {
-			t.Fatalf("%q: %v, %v", raw, cfg.Sources, err)
+// The sources and the leagues come with the game nights or not at all: a service that starts
+// without what they need would leave the sources to nobody once the clock has let go of them.
+func TestConfigSwitches(t *testing.T) {
+	for name, on := range map[string]func(Config) bool{"SOURCES_IN_FLOWS": func(c Config) bool { return c.Sources },
+		"LEAGUES_IN_FLOWS": func(c Config) bool { return c.Leagues }} {
+		base := map[string]string{"BACKEND_INTERNAL_URL": "http://b:1", "PIPELINE_API_TOKEN": "t", "RESTATE_IDENTITY_KEYS": "off", name: "true"}
+		if _, err := LoadConfig(env(base)); err == nil {
+			t.Fatalf("%s accepted without the game nights", name)
 		}
-	}
-	base["SOURCES_IN_FLOWS"] = "yes please"
-	if _, err := LoadConfig(env(base)); err == nil {
-		t.Fatal("neither true nor false accepted")
+		base["DATA_PLATFORM_URL"], base["FEATURES_SERVER_ENDPOINT"] = "http://data-platform:8001", "http://features:8080"
+		for raw, want := range map[string]bool{"true": true, "1": true, "false": false, "": false} {
+			base[name] = raw
+			if cfg, err := LoadConfig(env(base)); err != nil || on(cfg) != want || cfg.Sources && cfg.Leagues {
+				t.Fatalf("%s=%q: %+v, %v", name, raw, cfg, err)
+			}
+		}
+		base[name] = "yes please"
+		if _, err := LoadConfig(env(base)); err == nil {
+			t.Fatalf("%s: neither true nor false accepted", name)
+		}
 	}
 }

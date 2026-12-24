@@ -12,8 +12,8 @@ import (
 )
 
 // DataPlatform is the data platform's step routes, with the pipeline token: the
-// looks at a night, a morning, a job of the calendar, an outside source and the unread
-// news, and what the pricing engine's rerun is followed by.
+// looks at a night, a morning, a job of the calendar, an outside source, the unread news
+// and a fantasy league, and what the pricing engine's rerun is followed by.
 //
 // A look does one thing and answers when the next one is. A pipeline that failed
 // is an answer like any other (what failed, and when it is tried again), so a call
@@ -63,7 +63,13 @@ func (d *DataPlatform) LookAtUnreadNews(ctx context.Context, look dataplatform.L
 	return post[dataplatform.LookAnswer](ctx, d.as("news-claims"), newsTimeout, dataplatform.LookAtUnreadNewsPath(), look)
 }
 
-// ReadTimers lists every night, morning and calendar job that has a time.
+// LookAtLeague asks ESPN whether a fantasy league has changed, and stores what has. It isn't
+// reported as a run of a job: a league somebody has open is asked about six times a minute.
+func (d *DataPlatform) LookAtLeague(ctx context.Context, league string, look dataplatform.Look) (dataplatform.LookAnswer, error) {
+	return post[dataplatform.LookAnswer](ctx, d.client, leagueTimeout, dataplatform.LookAtLeaguePath(league), look)
+}
+
+// ReadTimers lists every night, morning, calendar job and league that has a time.
 func (d *DataPlatform) ReadTimers(ctx context.Context) (dataplatform.Timers, error) {
 	return post[dataplatform.Timers](ctx, d.client, quickTimeout, dataplatform.ReadTimersPath(), struct{}{})
 }

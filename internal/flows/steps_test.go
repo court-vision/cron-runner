@@ -57,26 +57,28 @@ func TestAStepSendsTheTokenAndReadsTheAnswer(t *testing.T) {
 // Each object serves every command our services send it, and what the flows send
 // each other: no more and no fewer, since registration waits for exactly these.
 // Without the data platform's and the engine's addresses the game nights' four aren't
-// there, nor is their list of timers asked for, and the sources' four come with
-// SOURCES_IN_FLOWS on top of those.
+// there, nor is their list of timers asked for. The sources' four come with
+// SOURCES_IN_FLOWS on top of those, and the leagues with LEAGUES_IN_FLOWS.
 func TestTheObjectsServeTheirCommands(t *testing.T) {
 	cfg := Config{BackendURL: "http://backend", Token: "tok"}
 	team := []string{"Account", "Ask", "Lane", "Pickup", "Timers"}
 	for _, c := range []struct {
 		platform, features string
-		sources            bool
+		sources, leagues   bool
 		want               []string
 		lists              []string
 	}{
-		{"", "", false, team, []string{"rows"}},
-		{"http://data", "", true, team, []string{"rows"}},
-		{"", "http://features", true, team, []string{"rows"}},
-		{"http://data", "http://features", false, []string{"Account", "Ask", "Calendar", "Engine", "Lane", "Morning", "Night", "Pickup", "Timers"},
+		{"", "", false, false, team, []string{"rows"}},
+		{"http://data", "", true, true, team, []string{"rows"}},
+		{"", "http://features", true, true, team, []string{"rows"}},
+		{"http://data", "http://features", false, false, []string{"Account", "Ask", "Calendar", "Engine", "Lane", "Morning", "Night", "Pickup", "Timers"},
 			[]string{"rows", "game-nights"}},
-		{"http://data", "http://features", true, []string{"Account", "Ask", "Calendar", "Engine", "Lane", "LateScratch", "Morning", "NewsReader",
+		{"http://data", "http://features", false, true, []string{"Account", "Ask", "Calendar", "Engine", "Lane", "League", "Morning", "Night", "Pickup",
+			"Timers"}, []string{"rows", "game-nights"}},
+		{"http://data", "http://features", true, false, []string{"Account", "Ask", "Calendar", "Engine", "Lane", "LateScratch", "Morning", "NewsReader",
 			"Night", "Pickup", "Source", "Team", "Timers"}, []string{"rows", "game-nights"}},
 	} {
-		cfg.DataPlatformURL, cfg.FeaturesURL, cfg.Sources = c.platform, c.features, c.sources
+		cfg.DataPlatformURL, cfg.FeaturesURL, cfg.Sources, cfg.Leagues = c.platform, c.features, c.sources, c.leagues
 		services := Connect(cfg, zerolog.Nop())
 		if got := slices.Sorted(maps.Keys(services.Handlers())); !slices.Equal(got, c.want) {
 			t.Fatalf("%+v: registers %v, want %v", c, got, c.want)
@@ -101,26 +103,28 @@ func TestTheObjectsServeTheirCommands(t *testing.T) {
 // A time for an object goes where that object is served, and one that isn't there because of a
 // setting is told apart from one this build has never heard of.
 func TestATimeGoesToWhatIsServed(t *testing.T) {
-	off, nights, all := Serving{}, Serving{GameNights: true}, Serving{GameNights: true, Sources: true}
+	off, nights, sources, all := Serving{}, Serving{GameNights: true}, Serving{GameNights: true, Sources: true},
+		Serving{GameNights: true, Sources: true, Leagues: true}
 	for _, c := range []struct {
 		object, key string
 		by          []Serving // who takes it
 		unknown     bool
 	}{
-		{"Pickup", "41", []Serving{off, nights, all}, false},
-		{"Lane", "21", []Serving{off, nights, all}, false},
-		{"Ask", "21", []Serving{off, nights, all}, false},
-		{"Night", "2026-12-25", []Serving{nights, all}, false},
-		{"Morning", "2026-12-25", []Serving{nights, all}, false},
-		{"Calendar", "day-turn", []Serving{nights, all}, false},
-		{"Calendar", "question-retention", []Serving{nights, all}, false},
-		{"Calendar", "pre-game", []Serving{all}, false},
-		{"Source", "availability", []Serving{all}, false},
-		{"NewsReader", "nba", []Serving{all}, false},
-		{"Team", "21", []Serving{all}, false},
+		{"Pickup", "41", []Serving{off, nights, sources, all}, false},
+		{"Lane", "21", []Serving{off, nights, sources, all}, false},
+		{"Ask", "21", []Serving{off, nights, sources, all}, false},
+		{"Night", "2026-12-25", []Serving{nights, sources, all}, false},
+		{"Morning", "2026-12-25", []Serving{nights, sources, all}, false},
+		{"Calendar", "day-turn", []Serving{nights, sources, all}, false},
+		{"Calendar", "question-retention", []Serving{nights, sources, all}, false},
+		{"Calendar", "pre-game", []Serving{sources, all}, false},
+		{"Source", "availability", []Serving{sources, all}, false},
+		{"NewsReader", "nba", []Serving{sources, all}, false},
+		{"Team", "21", []Serving{sources, all}, false},
+		{"League", "3", []Serving{all}, false},
 		{"Season", "2027", nil, true},
 	} {
-		for _, serving := range []Serving{off, nights, all} {
+		for _, serving := range []Serving{off, nights, sources, all} {
 			served, known := serving.takes(c.object, c.key)
 			if served != slices.Contains(c.by, serving) || known == c.unknown {
 				t.Errorf("%s %s with %+v: served %v, known %v", c.object, c.key, serving, served, known)
@@ -130,7 +134,7 @@ func TestATimeGoesToWhatIsServed(t *testing.T) {
 }
 
 // What a run of a job came to goes to the data platform under the job's name; the
-// steps of a command, and reading the timers, are nobody's job.
+// steps of a command, reading the timers and asking about a league are nobody's job.
 func TestAStepThatIsAJobsRunIsReported(t *testing.T) {
 	platform, others := newFakeBackend("tok"), newFakeBackend("tok")
 	here, there := httptest.NewServer(platform), httptest.NewServer(others)
@@ -150,6 +154,7 @@ func TestAStepThatIsAJobsRunIsReported(t *testing.T) {
 		platform.answers(dataplatform.LookAtSourcePath(source), dataplatform.LookAnswer{Did: "nothing due"})
 	}
 	platform.answers(dataplatform.LookAtUnreadNewsPath(), http.StatusServiceUnavailable)
+	platform.answers(dataplatform.LookAtLeaguePath("3"), dataplatform.LookAnswer{Did: "nothing has changed"})
 	others.answers(backend.AnswerLateScratchPath(), backend.ScratchAnswer{Outcome: backend.ScratchOutcomeAnswered})
 	others.answers(backend.LookAtTeamPath("7"), backend.TeamAnswer{Did: "nothing due"})
 	others.answers(backend.SaveSettingsPath("11"), backend.SettingsAnswer{Outcome: backend.SettingsOutcomeSaved})
@@ -178,6 +183,9 @@ func TestAStepThatIsAJobsRunIsReported(t *testing.T) {
 		}
 	}
 	_, _ = services.DataPlatform.LookAtUnreadNews(ctx, look)
+	if _, err := services.DataPlatform.LookAtLeague(ctx, "3", look); err != nil {
+		t.Fatal(err)
+	}
 	_, _ = services.Backend.AnswerLateScratch(ctx, backend.ScratchedPlayer{})
 	_, _ = services.Backend.LookAtTeam(ctx, "7", backend.LookAtTeam{})
 	if _, err := services.Backend.SaveSettings(ctx, "11", backend.SaveSettings{GoodUntil: time.Now().Add(time.Minute)}); err != nil {

@@ -84,7 +84,7 @@ func TestEndToEnd(t *testing.T) {
 
 	reports := reporter.New(platformStub.URL, testToken, zerolog.Nop())
 	steps, retry := NewBackend(stub.URL, testToken, reports), Retry{First: time.Second, Max: 2 * time.Second}
-	serving := Serving{GameNights: true, Sources: true}
+	serving := Serving{GameNights: true, Sources: true, Leagues: true}
 	looks, features := NewDataPlatform(platformStub.URL, testToken, reports), NewFeatures(engineStub.URL, "features-token", reports)
 	handler, err := server.NewRestate().
 		Bind(Pickup{Backend: steps, Retry: retry}.Definition()).
@@ -100,6 +100,7 @@ func TestEndToEnd(t *testing.T) {
 		Bind(NewsReader{DataPlatform: looks, Serving: serving, Retry: retry}.Definition()).
 		Bind(LateScratch{Backend: steps, Retry: retry}.Definition()).
 		Bind(Team{Backend: steps, Retry: retry}.Definition()).
+		Bind(League{DataPlatform: looks, Serving: serving, Retry: retry}.Definition()).
 		WithIdentityV1(identity).Handler()
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +108,7 @@ func TestEndToEnd(t *testing.T) {
 	srv := HTTPServer(flowsAddr, handler) // as cmd/flows serves it
 	go func() { _ = srv.ListenAndServe() }()
 	defer func() { srv.Close() }()
-	services := Services{Backend: steps, DataPlatform: looks, Features: features, Sources: true}
+	services := Services{Backend: steps, DataPlatform: looks, Features: features, Sources: true, Leagues: true}
 	register := func() {
 		t.Helper()
 		if !(Register{AdminURL: admin, SelfURL: "http://" + flowsAddr, Log: zerolog.Nop(), Want: services.Handlers(),
@@ -128,6 +129,7 @@ func TestEndToEnd(t *testing.T) {
 			"LateScratch": func(t *testing.T) { lateScratchEndToEnd(t, platform, fake) },
 			"Team":        func(t *testing.T) { teamEndToEnd(t, platform, fake) },
 			"Account":     func(t *testing.T) { accountEndToEnd(t, platform, fake) },
+			"League":      func(t *testing.T) { leagueEndToEnd(t, platform) },
 		} {
 			t.Run(name, func(t *testing.T) { t.Parallel(); test(t) })
 		}
@@ -149,7 +151,7 @@ func TestEndToEnd(t *testing.T) {
 	})
 
 	t.Run("without SOURCES_IN_FLOWS what isn't served is left out", func(t *testing.T) {
-		services.Sources = false
+		services.Sources, services.Leagues = false, false
 		without := server.NewRestate()
 		for _, object := range services.Objects() {
 			without = without.Bind(object)
@@ -351,7 +353,8 @@ func pickupEndToEnd(t *testing.T, fake *fakeBackend) {
 			dataplatform.NightObject: {fireHandler, timeHandler}, MorningObject: {fireHandler, timeHandler},
 			backend.CalendarObject: {fireHandler, timeHandler}, dataplatform.EngineObject: {fireHandler},
 			dataplatform.SourceObject: {fireHandler, timeHandler}, NewsReaderObject: {fireHandler, timeHandler},
-			LateScratchObject: {changedHandler, fireHandler}, backend.TeamObject: {hearHandler, fireHandler, timeHandler}} {
+			LateScratchObject: {changedHandler, fireHandler}, backend.TeamObject: {hearHandler, fireHandler, timeHandler},
+			backend.LeagueObject: {fireHandler, timeHandler}} {
 			for _, handler := range handlers {
 				body := []byte(nil)
 				if handler == timeHandler {

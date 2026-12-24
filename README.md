@@ -63,7 +63,7 @@ gofer/
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
 │   ├── ingress/               # Sends signed messages to the flows' objects: the client, and what the clock says of the night
 │   ├── wire/                  # The live wire: sheet diffs, topics, the stream hub and server, and the clock's forwarder
-│   ├── flows/                 # The durable flows Restate runs (pickups, stream lanes, asks, game nights, outside sources, settings), their steps' clients, registration
+│   ├── flows/                 # The durable flows Restate runs (pickups, stream lanes, asks, game nights, outside sources, leagues, settings), their steps' clients, registration
 │   └── logger/logger.go       # zerolog setup (JSON or console)
 ├── Dockerfile.clock           # One per service (Railway: RAILWAY_DOCKERFILE_PATH)
 ├── Dockerfile.live-wire
@@ -420,6 +420,7 @@ the desk ── POST /teams/{id}/pickups ──► backend (checks it, takes an 
 | `LateScratch` ([`late_scratch.go`](internal/flows/late_scratch.go)) | a night and a player (`2026-12-25-1641705`) | none: a source's look tells it of the change | the swap it calls for, on every team that wants one |
 | `Team` ([`team.go`](internal/flows/team.go)) | the id of a team Dime runs | `look` (its check-in ended) | records what came in about its players, and starts the check-in that is due |
 | `Account` ([`account.go`](internal/flows/account.go)) | a user's id | `save`: settings, stored in one step, after which what they decide looks again | none |
+| `League` ([`league.go`](internal/flows/league.go)) | the id of a fantasy league that somebody here has a team in | `open`: somebody has it open, until a time | asks ESPN whether the league has changed, and keeps our copy of it |
 | `Timers` ([`timers.go`](internal/flows/timers.go)) | `rows` (the backend's), `game-nights` (the data platform's) | none: `restore` is called by this service when it starts, or by hand | reads every timer the rows call for and sends each object its time |
 
 One handler runs at a time per key, so a cancel waits for a running attempt. The steps are the backend's
@@ -469,6 +470,7 @@ lists it, the process exits with an error and Railway starts it again.
 | `FEATURES_SERVER_ENDPOINT` | — | The features service's private URL (the pricing engine), as the backend has it. |
 | `FEATURES_TOKEN` | — | Its bearer, as the backend has it. |
 | `SOURCES_IN_FLOWS` | `false` | `true`: `Source`, `NewsReader`, `LateScratch` and `Team` are served, and the calendar's `pre-game`. Needs the game nights (the service doesn't start otherwise). |
+| `LEAGUES_IN_FLOWS` | `false` | `true`: `League` is served (see **The leagues**). Needs the game nights (the service doesn't start otherwise). |
 | `HEARTBEAT_URL` | — | The outside monitor's, as on the clock: a `GET` after the success report of a source's read reaches the data platform, at most once a minute (see **Alerting**). |
 | `RESTATE_ADMIN_URL` | — | Restate's admin API (`http://${{restate.RAILWAY_PRIVATE_DOMAIN}}:9070`). Unset: no registration. |
 | `RESTATE_INGRESS_URL` | the admin API's host, port 8080 | Restate's ingress, where it asks for the timers to be restored. |
@@ -639,6 +641,27 @@ looks once at what is due at that time; `pre-game`, whose object stays, lets go 
 anything. The triggers go on writing events meanwhile, so the clock's listener picks up those of the last 24 hours and
 every due event left, and finds what the flows did already done. Before the game nights go back (above), this has to: a
 `flows` with the sources and without the game nights doesn't start.
+
+### The leagues
+
+```
+ somebody opens a team's page ──► backend ── open, good for 3 min ──► League/{id} ── a look, with the mark ──► data platform
+                                  (once a minute while they do)           │           POST /v1/internal/flows/leagues/{league}/look
+                                                                          └─ again in 10 s, or in 15 min once nobody has it open
+```
+
+ESPN can't tell us when a league changes, so each league that somebody here has a team in is asked about on a beat of its
+own. The data platform asks ESPN whether anything has changed since its last read (nearly always no: an empty answer),
+stores what has in our one copy of the league (`usr.league_copies`), and says when to ask again. How often is its to
+decide; the object holds the timer, its own notes on the last check of the copy (the mark), and until when somebody has
+the league open.
+
+- **A league that nobody has opened yet** gets its first time from the list that is read when this service starts and once
+  each day has turned (`Timers/game-nights`).
+- **Not reported** as runs of a job: an open league is asked about six times a minute. The data platform logs each league
+  it can't read.
+- **On and off**: `LEAGUES_IN_FLOWS=true` on `flows`, and nothing on any other service. Off, the times are left out, and the
+  backend, whose word nobody takes, says it once in ten minutes.
 
 ## Logging
 

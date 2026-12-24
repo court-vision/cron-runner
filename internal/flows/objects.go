@@ -29,6 +29,7 @@ type Services struct {
 	DataPlatform *DataPlatform // nil: no game nights
 	Features     *Features     // nil: no game nights
 	Sources      bool          // SOURCES_IN_FLOWS: the outside sources and what follows from them, with the game nights
+	Leagues      bool          // LEAGUES_IN_FLOWS: our copy of each fantasy league, with the game nights
 }
 
 // Connect makes the clients for the addresses cfg has. With the data platform's,
@@ -44,7 +45,7 @@ func Connect(cfg Config, log zerolog.Logger) Services {
 			}
 		}
 	}
-	s := Services{Backend: NewBackend(cfg.BackendURL, cfg.Token, reports), Sources: cfg.Sources}
+	s := Services{Backend: NewBackend(cfg.BackendURL, cfg.Token, reports), Sources: cfg.Sources, Leagues: cfg.Leagues}
 	if cfg.GameNights() {
 		s.DataPlatform = NewDataPlatform(cfg.DataPlatformURL, cfg.Token, reports)
 		s.Features = NewFeatures(cfg.FeaturesURL, cfg.FeaturesToken, reports)
@@ -53,10 +54,11 @@ func Connect(cfg Config, log zerolog.Logger) Services {
 }
 
 // serving is what the objects may send to each other. The sources need the game nights'
-// objects: what one finds has the engine price again and times the calendar.
+// objects: what one finds has the engine price again and times the calendar. The leagues
+// need the data platform, whose list of timers is read for the game nights.
 func (s Services) serving() Serving {
 	nights := s.DataPlatform != nil && s.Features != nil
-	return Serving{GameNights: nights, Sources: nights && s.Sources}
+	return Serving{GameNights: nights, Sources: nights && s.Sources, Leagues: nights && s.Leagues}
 }
 
 // Objects are the definitions this service serves, over those services' steps.
@@ -85,6 +87,9 @@ func (s Services) Objects() []restate.ServiceDefinition {
 			Team{Backend: s.Backend}.Definition(),
 		)
 	}
+	if serving.Leagues {
+		objects = append(objects, League{DataPlatform: s.DataPlatform, Serving: serving}.Definition())
+	}
 	return objects
 }
 
@@ -109,6 +114,9 @@ func (s Services) Handlers() map[string][]string {
 		handlers[NewsReaderObject] = NewsReaderHandlers
 		handlers[LateScratchObject] = LateScratchHandlers
 		handlers[backend.TeamObject] = TeamHandlers
+	}
+	if serving.Leagues {
+		handlers[backend.LeagueObject] = LeagueHandlers
 	}
 	return handlers
 }
