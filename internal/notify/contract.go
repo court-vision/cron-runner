@@ -52,7 +52,7 @@ type Notification struct {
 	// deployed first still gets its alert through.
 	_ struct{} `json:"-" additionalProperties:"true"`
 
-	Key    string  `json:"key" minLength:"1" doc:"Names this one notification. The same key sent to the same user again within a day arrives once, whatever else it says by then"`
+	Key    string  `json:"key" minLength:"1" doc:"Names this one notification. The same key sent to the same user again within a day arrives once, whatever else it says by then. All callers share these names, so start yours with your service's name, such as 'moxie/'"`
 	UserID UserID  `json:"user_id" doc:"Who it is for. The service finds the address and the devices"`
 	By     Way     `json:"by"`
 	Kind   *Kind   `json:"kind,omitempty" doc:"Which kind of alert it is. Needed when it goes by the user's own pick"`
@@ -177,7 +177,7 @@ func newAPI(mux *http.ServeMux, token string, send sendFunc) huma.API {
 		OperationID: "send",
 		Method:      http.MethodPost,
 		Path:        "/v1/send",
-		Description: "Send one notification to one user. A 2xx says what went out. A 5xx is worth asking again, with the same key: " +
+		Description: "Send one notification to one user. A 2xx says what went out. A 5xx is worth asking again, with the same key, and then only what is still missing goes out: " +
 			"502 when nothing could go out (or, by both, the email couldn't), 503 when the user can't be looked up. A 4xx is not: " +
 			"401 is the wrong token, 404 a user that doesn't exist, 422 a message this doesn't take.",
 		Errors: []int{http.StatusUnauthorized, http.StatusNotFound, http.StatusUnprocessableEntity,
