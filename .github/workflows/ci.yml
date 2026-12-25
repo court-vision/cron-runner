@@ -17,6 +17,15 @@ jobs:
   checks:
     runs-on: ubuntu-latest
 
+    # The notifier's queries run against it, as the database user they have in production.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 15
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,6 +48,8 @@ jobs:
           echo "RESTATE_SERVER_BIN=$RUNNER_TEMP/package/bin/restate-server" >> "$GITHUB_ENV"
 
       - name: Tests
+        env:
+          NOTIFIER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: go test -count=1 ./...
 
       - name: Restate image pin matches
@@ -49,15 +60,33 @@ jobs:
           docker build -q -f Dockerfile.clock -t clock .
           docker build -q -f Dockerfile.live-wire -t live-wire .
           docker build -q -f Dockerfile.flows -t flows .
+          docker build -q -f Dockerfile.notifier -t notifier .
           docker build -q -f Dockerfile.restate -t restate .
 
-  # Who reads which message is found in the readers' code, for the ops dashboard's Messages page.
+  # What the notifier takes and answers, for the services that call it, and who here reads which message of
+  # the others' (found in the code, for the ops dashboard's Messages page).
   messages:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Write the notifier's contract
+        run: go run ./cmd/notifier contract > "$RUNNER_TEMP/notifier.json"
+
+      - name: Leave it for the registry job
+        uses: actions/upload-artifact@v7
+        with:
+          name: contract
+          path: ${{ runner.temp }}/notifier.json
+          if-no-files-found: error
+          overwrite: true
 
       - name: Say which messages each program here uses
         uses: court-vision/typestry/uses@3c8577fb8677cdf47c2d91f06f528e8372203232
@@ -69,10 +98,23 @@ jobs:
   # the key beside a checkout).
   registry:
     needs: messages
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
     steps:
+      - name: Get the contract
+        uses: actions/download-artifact@v8
+        with:
+          name: contract
+
+      # Refuses a change that a caller's older build can't take
+      - name: Publish the contract
+        uses: court-vision/typestry@3c8577fb8677cdf47c2d91f06f528e8372203232
+        with:
+          service: notifier
+          document: notifier.json
+          key: ${{ secrets.TYPESTRY_DEPLOY_KEY }}
+
+      # Does nothing on a pull request
       - name: Tell the type registry
         uses: court-vision/typestry/tell@3c8577fb8677cdf47c2d91f06f528e8372203232
         with:
