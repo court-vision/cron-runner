@@ -193,6 +193,13 @@ func TestWhatAPushShows(t *testing.T) {
 	if full["url"] != most.URL || len(full["tag"]) != maxTag || shown(most)["tag"] != full["tag"] {
 		t.Errorf("at its longest: %v", full)
 	}
+	for _, odd := range []string{"\x00", `"`, "\\", "\u2028", "\x7f", "🏀"} {
+		// 4,096 bytes less what the encryption adds
+		if n := payload(Notification{Key: strings.Repeat(odd, 64/len(odd)), Title: strings.Repeat(odd, 500), Line: strings.Repeat(odd, 500),
+			URL: "/" + strings.Repeat(odd, 999/len(odd))}); len(n) > 3900 {
+			t.Errorf("%q makes a payload of %d bytes", odd, len(n))
+		}
+	}
 	most.URL, most.Tag = most.URL+"a", strings.Repeat("t", 5000)
 	if over := shown(most); over["url"] != "/" || len(over["tag"]) != maxTag || over["tag"] == full["tag"] {
 		t.Errorf("past it: %v", over)

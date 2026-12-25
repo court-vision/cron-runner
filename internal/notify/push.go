@@ -221,9 +221,9 @@ func payload(n Notification) []byte {
 // link is the page a tap opens: a path on the app's own site, or an https address of
 // ours. Anything else is the app's start. A browser reads //host/x and /\host/x (and
 // tabs or line ends inside either) as another site, so a path starts with one slash,
-// and neither holds a backslash, a space or a control character.
+// and neither holds a backslash, a quote, a space or a control character.
 func link(text string) string {
-	odd := strings.ContainsFunc(text, func(r rune) bool { return r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r) })
+	odd := strings.ContainsFunc(text, func(r rune) bool { return r == '\\' || r == '"' || unicode.IsSpace(r) || unicode.IsControl(r) })
 	if odd || text == "" || len(text) > maxURL {
 		return "/"
 	}
@@ -236,7 +236,17 @@ func link(text string) string {
 	return "/"
 }
 
-func oneLine(text string) string { return strings.Join(strings.Fields(text), " ") }
+// oneLine is a text on one line, without the control characters that no screen shows
+// (each of which JSON writes as six bytes).
+func oneLine(text string) string {
+	shown := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && !unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, text)
+	return strings.Join(strings.Fields(shown), " ")
+}
 
 func firstLine(body string) string {
 	for line := range strings.Lines(body) {
