@@ -162,6 +162,8 @@ func newAPI(mux *http.ServeMux, token string, send sendFunc) huma.API {
 	// Only the call itself is served: the contract is in typestry, and what an answer
 	// holds is the contract's, without Huma's link to its schema.
 	cfg.OpenAPIPath, cfg.DocsPath, cfg.SchemasPath, cfg.CreateHooks = "", "", "", nil
+	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{"HTTPBearer": {Type: "http", Scheme: "bearer"}}
+	cfg.Security = []map[string][]string{{"HTTPBearer": {}}}
 	api := humago.New(mux, cfg)
 	api.UseMiddleware(func(ctx huma.Context, next func(huma.Context)) {
 		shown, ok := strings.CutPrefix(ctx.Header("Authorization"), "Bearer ")
