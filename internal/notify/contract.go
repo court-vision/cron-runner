@@ -52,7 +52,7 @@ type Notification struct {
 	// deployed first still gets its alert through.
 	_ struct{} `json:"-" additionalProperties:"true"`
 
-	Key    string  `json:"key" minLength:"1" doc:"Names this one notification. The same key sent to the same user again within a day arrives once, whatever else it says by then. All callers share these names, so start yours with your service's name, such as 'moxie/'"`
+	Key    string  `json:"key" minLength:"1" doc:"Names this one notification. The same key sent to the same user again within a day arrives once, whatever else it says by then (only a restart of the service in between can repeat a push, which replaces the first on the phone). All callers share these names, so start yours with your service's name, such as 'moxie/'"`
 	UserID UserID  `json:"user_id" doc:"Who it is for. The service finds the address and the devices"`
 	By     Way     `json:"by"`
 	Kind   *Kind   `json:"kind,omitempty" doc:"Which kind of alert it is. Needed when it goes by the user's own pick"`
@@ -60,7 +60,7 @@ type Notification struct {
 	Title  string  `json:"title" minLength:"1" doc:"The push's title and the email's subject. A push shows its first 120 characters, without a leading 'Court Vision: '"`
 	Line   string  `json:"line,omitempty" doc:"What a push shows under the title, its first 240 characters. Left out, that is the first line of body"`
 	Body   string  `json:"body" minLength:"1" doc:"The email's text. A push needs it too, since one that no device takes goes by email"`
-	URL    string  `json:"url,omitempty" doc:"The page a tap on the push opens: a path on the app, or an https address on courtvision.dev. Anything else opens the app's start"`
+	URL    string  `json:"url,omitempty" doc:"The page a tap on the push opens: a path on the app, or an https address on courtvision.dev, of at most 1000 characters. Anything else opens the app's start"`
 	Tag    string  `json:"tag,omitempty" doc:"A newer push with the same tag replaces the older one on the phone. Left out, it is the key"`
 }
 
@@ -177,6 +177,8 @@ func newAPI(mux *http.ServeMux, token string, send sendFunc) huma.API {
 		OperationID: "send",
 		Method:      http.MethodPost,
 		Path:        "/v1/send",
+
+		BodyReadTimeout: bodyTimeout,
 		Description: "Send one notification to one user. A 2xx says what went out. A 5xx is worth asking again, with the same key, and then only what is still missing goes out: " +
 			"502 when nothing could go out (or, by both, the email couldn't), 503 when the user can't be looked up. A 4xx is not: " +
 			"401 is the wrong token, 404 a user that doesn't exist, 422 a message this doesn't take.",

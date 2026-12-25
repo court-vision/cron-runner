@@ -408,7 +408,7 @@ Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.live-
 - **A push that no device takes goes by email**, so nothing is lost for want of a phone. By `both`, an email that fails is a failure whatever the push did.
 - **Asked again, it arrives once.** The service remembers each `key` for a day, in memory, and what of it went: a second ask gets what is missing. Callers share the keys, so each starts its own with its name (`moxie/...`). After a restart Resend still refuses a second email under the key, and a push replaces the first by its tag.
 - **It never tries again by itself.** `502` (nothing could go out, or by `both` the email couldn't) and `503` (the user can't be looked up) are worth asking again with the same key. A `4xx` isn't.
-- **With Postgres down** it still reaches the owners (`OPS_ALERT_USER_IDS`): it keeps their address and devices, read as it starts and again on each send to them.
+- **With Postgres down** it still reaches the owners (`OPS_ALERT_USER_IDS`): it keeps their address, devices and picks, read as it starts and again on each send to them. `/health` answers `503` until it has read them once, so a build deployed while Postgres is down doesn't replace the one that knows them.
 - **A device that is gone** (`404` or `410`) has its row deleted, and so has one whose endpoint isn't one of the browser vendors' push services, which is never posted to. Other failures are counted on the row.
 - **No address and no endpoint is logged**, nor in an error it answers.
 
@@ -423,7 +423,7 @@ Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.live-
 | `VAPID_SUBJECT` | `https://www.courtvision.dev` | Whom a push service may write to about the pushes. |
 | `PORT` | `8084` | Railway injects it. |
 
-Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.notifier`, the variables above, health check `/health` and a public domain, so that an outside monitor can ask `/health` too. Callers use the private one. Give it 40 seconds to drain, so a deploy doesn't cut off a send. Tests: `go test ./internal/notify/` plays the push services and Resend itself. `NOTIFIER_TEST_DATABASE_URL`, a superuser on a throwaway Postgres, adds the queries, run as the user that `role.sql` makes.
+Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.notifier`, the variables above, health check `/health` and a public domain, so that an outside monitor can ask `/health` too. Callers use the private one. Give it 45 seconds to drain, so a deploy doesn't cut off a send. Tests: `go test ./internal/notify/` plays the push services and Resend itself. `NOTIFIER_TEST_DATABASE_URL`, a superuser on a throwaway Postgres, adds the queries, run as the user that `role.sql` makes.
 
 ## Durable flows on Restate
 

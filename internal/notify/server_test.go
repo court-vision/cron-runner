@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -62,7 +63,7 @@ func TestTheCall(t *testing.T) {
 			case "-":
 				shown = ""
 			}
-			status, said := call(t, NewHandler(token, w.sender.Send), shown, c.body)
+			status, said := call(t, NewHandler(token, w.sender.Send, w.sender.KnowOwners), shown, c.body)
 			if status != c.status {
 				t.Fatalf("%d %v", status, said)
 			}
@@ -78,13 +79,35 @@ func TestTheCall(t *testing.T) {
 }
 
 func TestOnlyTheCallAndHealthAreServed(t *testing.T) {
-	h := NewHandler(token, nil)
+	h := NewHandler(token, nil, func(context.Context) bool { return true })
 	for path, want := range map[string]int{"/health": 200, "/docs": 404, "/openapi.json": 404, "/schemas/Sent.json": 404, "/": 404} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 		if w.Code != want {
 			t.Errorf("%s: %d", path, w.Code)
 		}
+	}
+}
+
+func TestHealthyOnceTheOwnersAreKnown(t *testing.T) {
+	w := newWorld(t)
+	w.db.down = true
+	w.restart(t, 1, 99) // nobody is 99, which is no reason to be down for ever
+	health := func() int {
+		got := httptest.NewRecorder()
+		NewHandler(token, w.sender.Send, w.sender.KnowOwners).ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/health", nil))
+		return got.Code
+	}
+	if got := health(); got != http.StatusServiceUnavailable {
+		t.Errorf("started with the database down: %d", got)
+	}
+	w.db.down = false
+	if got := health(); got != http.StatusOK {
+		t.Errorf("once it is back: %d", got)
+	}
+	w.db.down = true
+	if got := health(); got != http.StatusOK {
+		t.Errorf("when it goes again: %d", got)
 	}
 }
 

@@ -24,11 +24,12 @@ type Sender struct {
 	once   *once
 	log    zerolog.Logger
 
-	// The owners as they last read, so that word of the database being down still
-	// reaches them.
-	owners []UserID
-	mu     sync.Mutex
-	kept   map[UserID]Person
+	// The owners as the database last had them, so that word of it being down still
+	// reaches them. One it says is no user is kept as nothing at all.
+	owners  []UserID
+	mu      sync.Mutex
+	kept    map[UserID]Person
+	reading sync.Mutex // held by KnowOwners: one at a time reads
 }
 
 // NewSender makes a Sender.
@@ -36,18 +37,29 @@ func NewSender(people people, push *Pusher, mail *Mailer, owners []UserID, log z
 	return &Sender{people: people, push: push, mail: mail, once: newOnce(), log: log, owners: owners, kept: map[UserID]Person{}}
 }
 
-// KnowOwners reads the owners, as the service starts. One it can't read is known from
-// the first send to them that can.
-func (s *Sender) KnowOwners(ctx context.Context) {
+// KnowOwners reads the owners it hasn't read yet, and says whether that is all of them.
+// It is asked as the service starts and by each health check. So a new build that can't
+// read them isn't healthy, and the one before it, which can still reach them, stays.
+func (s *Sender) KnowOwners(ctx context.Context) bool {
+	s.reading.Lock()
+	defer s.reading.Unlock()
 	for _, owner := range s.owners {
-		who, err := s.people.Find(ctx, owner, nil)
-		if err != nil {
-			s.log.Error().Err(err).Int("user_id", int(owner)).Msg("owner_unread")
+		if _, known := s.lastKnown(owner); known {
 			continue
 		}
+		who, err := s.people.Find(ctx, owner, nil)
+		if err != nil && !errors.Is(err, ErrNobody) {
+			s.log.Error().Err(err).Int("user_id", int(owner)).Msg("owner_unread")
+			return false
+		}
 		s.keep(owner, who)
+		if err != nil {
+			s.log.Error().Int("user_id", int(owner)).Msg("owner_is_nobody")
+			continue
+		}
 		s.log.Info().Int("user_id", int(owner)).Int("devices", len(who.Devices)).Msg("owner_known")
 	}
+	return true
 }
 
 func (s *Sender) keep(user UserID, who Person) {
@@ -56,11 +68,19 @@ func (s *Sender) keep(user UserID, who Person) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.kept[user] = Person{Address: who.Address, Devices: who.Devices}
+	who.TeamPicks, who.TeamsOwn = nil, "" // one team's, and the next send may be about another
+	s.kept[user] = who
+}
+
+func (s *Sender) lastKnown(user UserID) (Person, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	who, known := s.kept[user]
+	return who, known
 }
 
 // find is whom to reach, and whether the database said so. When it can't be read, an
-// owner is as last known: with no picks, so what goes by their pick goes by email.
+// owner is as last known, with the account's picks and address for every team.
 func (s *Sender) find(ctx context.Context, n Notification) (Person, bool, error) {
 	who, err := s.people.Find(ctx, n.UserID, n.TeamID)
 	if err == nil {
@@ -68,11 +88,11 @@ func (s *Sender) find(ctx context.Context, n Notification) (Person, bool, error)
 		return who, true, nil
 	}
 	if errors.Is(err, ErrNobody) {
+		s.keep(n.UserID, Person{})
 		return Person{}, true, err
 	}
-	s.mu.Lock()
-	who, known := s.kept[n.UserID]
-	s.mu.Unlock()
+	who, known := s.lastKnown(n.UserID)
+	known = known && (who.Address != "" || len(who.Devices) > 0)
 	s.log.Error().Err(err).Int("user_id", int(n.UserID)).Bool("known", known).Msg("user_unreadable")
 	if !known {
 		return Person{}, false, ErrUnreadable
@@ -120,6 +140,9 @@ func (s *Sender) Send(ctx context.Context, n Notification) (Sent, error) {
 	way := string(n.By)
 	if n.By == WayPick {
 		way = who.way(*n.Kind)
+	}
+	if r.sent.Devices > 0 {
+		way = string(WayBoth) // the push went and its email didn't, so that is still owed, whatever the pick is by now
 	}
 	if way == off {
 		log.Info().Str("kind", string(*n.Kind)).Msg("switched_off")

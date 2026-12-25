@@ -186,6 +186,17 @@ func TestWhatAPushShows(t *testing.T) {
 	if plain["title"] != "<b>A & B</b>" || plain["body"] != "The first line." || plain["url"] != "/" || plain["tag"] != "k" {
 		t.Errorf("with only what is needed: %v", plain)
 	}
+
+	// A payload over the push services' limit would reach no phone
+	most := Notification{Key: strings.Repeat("🏀", 2000), Title: strings.Repeat("🏀", 2000), Body: strings.Repeat("🏀", 9000), URL: "/" + strings.Repeat("a", maxURL-1)}
+	full := shown(most)
+	if full["url"] != most.URL || len(full["tag"]) != maxTag || shown(most)["tag"] != full["tag"] {
+		t.Errorf("at its longest: %v", full)
+	}
+	most.URL, most.Tag = most.URL+"a", strings.Repeat("t", 5000)
+	if over := shown(most); over["url"] != "/" || len(over["tag"]) != maxTag || over["tag"] == full["tag"] {
+		t.Errorf("past it: %v", over)
+	}
 }
 
 func TestParseVAPIDKey(t *testing.T) {

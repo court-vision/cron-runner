@@ -263,7 +263,7 @@ func (w *world) set(change func(*Person)) {
 
 func alert(by Way) Notification {
 	return Notification{Key: "late:1", UserID: 1, By: by, Title: "Court Vision: Wembanyama is out",
-		Line: "Start Chet Holmgren at C", Body: "Team: Goblins\n\nVictor Wembanyama is out.", URL: "/week", Tag: "lineup:7"}
+		Line: "Start Chet Holmgren at C", Body: "Team: Example\n\nVictor Wembanyama is out.", URL: "/week", Tag: "lineup:7"}
 }
 
 func ofKind(kind Kind) Notification {

@@ -43,7 +43,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           notify.NewHandler(cfg.Token, sender.Send),
+		Handler:           notify.NewHandler(cfg.Token, sender.Send, sender.KnowOwners),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}

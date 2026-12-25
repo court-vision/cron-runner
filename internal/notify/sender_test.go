@@ -38,7 +38,7 @@ func TestAPushThatNoDeviceTakesGoesByEmail(t *testing.T) {
 			}
 			got := w.email(0)
 			if got.From != "Court Vision <"+from+">" || got.To[0] != wembys || got.Subject != "Court Vision: Wembanyama is out" ||
-				got.Text != "Team: Goblins\n\nVictor Wembanyama is out." {
+				got.Text != "Team: Example\n\nVictor Wembanyama is out." {
 				t.Errorf("%+v", got)
 			}
 			if w.emails[0].header.Get("Authorization") != "Bearer "+resendKey {
@@ -215,6 +215,26 @@ func TestAnEmailThatFailsIsAFailureAndOnlyItIsSentAgain(t *testing.T) {
 	}
 }
 
+func TestTheEmailThatIsOwedGoesWhateverThePickIsByThen(t *testing.T) {
+	for _, now := range []string{"push", "off"} {
+		w := newWorld(t)
+		pick := func(way string) {
+			w.set(func(who *Person) { who.Picks = map[string]string{string(KindDimePaused): way} })
+		}
+		pick("both")
+		w.mail = http.StatusTooManyRequests
+		if _, err := w.send(ofKind(KindDimePaused)); !errors.Is(err, ErrNotSent) {
+			t.Fatalf("%s: %v", now, err)
+		}
+		w.mail = http.StatusOK
+		pick(now)
+		sent, err := w.send(ofKind(KindDimePaused))
+		if err != nil || sent != (Sent{Devices: 2, Email: true}) || len(w.pushes) != 2 || len(w.emails) != 1 {
+			t.Errorf("%s: %+v, %v, %d pushes, %d emails", now, sent, err, len(w.pushes), len(w.emails))
+		}
+	}
+}
+
 func TestAnotherEmailUnderWayUnderItsKeyIsNotTakenForSent(t *testing.T) {
 	w := newWorld(t)
 	w.mail, w.name = http.StatusConflict, "concurrent_idempotent_requests"
@@ -245,7 +265,7 @@ func TestAnOwnerIsReachedWithTheDatabaseDown(t *testing.T) {
 	if len(w.db.recorded) != 0 {
 		t.Error("the rows were written to")
 	}
-	// Their picks can't be read, so it emails
+	// They never picked, so it emails
 	sent, err = w.send(func() Notification { n := ofKind(KindDimePaused); n.Key = "paused:1"; return n }())
 	if err != nil || sent != (Sent{Email: true}) || w.email(0).To[0] != wembys {
 		t.Fatalf("pick: %+v, %v", sent, err)
@@ -256,6 +276,39 @@ func TestAnOwnerIsReachedWithTheDatabaseDown(t *testing.T) {
 	w.db.users[2] = Person{Address: "chet@example.com"}
 	if _, err := w.send(other); !errors.Is(err, ErrUnreadable) {
 		t.Errorf("anybody else: %v", err)
+	}
+}
+
+func TestAnOwnersOwnPicksHoldWithTheDatabaseDown(t *testing.T) {
+	w := newWorld(t, 1)
+	w.set(func(who *Person) {
+		who.Picks = map[string]string{string(KindDimePaused): "off"}
+		who.TeamPicks, who.TeamsOwn = map[string]string{string(KindDimePaused): "push"}, "team@example.com"
+	})
+	if sent, err := w.send(ofKind(KindDimePaused)); err != nil || sent != (Sent{Devices: 2}) {
+		t.Fatalf("the team's: %+v, %v", sent, err)
+	}
+	w.db.down = true
+	paused, scratch := ofKind(KindDimePaused), ofKind(KindLateScratch)
+	paused.Key, scratch.Key = "paused:2", "late:2"
+	if sent, err := w.send(paused); err != nil || !sent.Off {
+		t.Errorf("the account's, which is off: %+v, %v", sent, err)
+	}
+	// What was one team's isn't kept for the next
+	if sent, err := w.send(scratch); err != nil || !sent.Email || w.email(0).To[0] != wembys {
+		t.Errorf("%+v, %v", sent, err)
+	}
+}
+
+func TestAnOwnerWhoIsNoUserAnyMoreIsForgotten(t *testing.T) {
+	w := newWorld(t, 1)
+	delete(w.db.users, 1)
+	if _, err := w.send(alert(WayEmail)); !errors.Is(err, ErrNobody) {
+		t.Fatalf("%v", err)
+	}
+	w.db.down = true
+	if _, err := w.send(alert(WayEmail)); !errors.Is(err, ErrUnreadable) || len(w.emails) != 0 {
+		t.Errorf("%v, %d emails", err, len(w.emails))
 	}
 }
 

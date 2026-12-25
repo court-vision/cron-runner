@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,10 +22,14 @@ import (
 )
 
 const (
-	// What a push shows of a text. The payload a push service carries is capped near
-	// 4 KB, and a notification needs far less.
+	// What a push shows of a text, in characters. The payload a push service carries is
+	// capped near 4 KB, and a notification needs far less.
 	maxTitle = 120
 	maxLine  = 240
+	// The two that can't be cut, in bytes: a longer tag goes as its hash, and a longer
+	// address as the app's start.
+	maxTag = 64
+	maxURL = 1000
 	// pushTTL is how long a push service keeps a push for a device that is offline. An
 	// alert is about today, so one never arrives the next morning.
 	pushTTL = 12 * time.Hour
@@ -196,6 +202,10 @@ func payload(n Notification) []byte {
 	if tag == "" {
 		tag = n.Key // asked for again after a restart, it replaces itself
 	}
+	if len(tag) > maxTag {
+		sum := sha256.Sum256([]byte(tag))
+		tag = hex.EncodeToString(sum[:])
+	}
 	var out bytes.Buffer
 	enc := json.NewEncoder(&out)
 	enc.SetEscapeHTML(false)
@@ -214,7 +224,7 @@ func payload(n Notification) []byte {
 // and neither holds a backslash, a space or a control character.
 func link(text string) string {
 	odd := strings.ContainsFunc(text, func(r rune) bool { return r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r) })
-	if odd || text == "" {
+	if odd || text == "" || len(text) > maxURL {
 		return "/"
 	}
 	if strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "//") {
