@@ -1,0 +1,27 @@
+# The notification service (cmd/notifier): its own Railway service, built from
+# this repo with RAILWAY_DOCKERFILE_PATH=Dockerfile.notifier.
+FROM golang:1.25-alpine AS builder
+
+WORKDIR /app
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o notifier ./cmd/notifier
+
+# The push services and Resend are reached over https
+FROM alpine:latest AS certs
+RUN apk --no-cache add ca-certificates
+
+FROM scratch
+
+COPY --from=builder /app/notifier /notifier
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+
+# Railway injects PORT; 8084 otherwise.
+EXPOSE 8084
+
+CMD ["/notifier"]

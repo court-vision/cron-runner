@@ -1,14 +1,15 @@
 # gofer
 
-[Court Vision](https://github.com/court-vision)'s orchestration repo: it decides when work runs and in what order, and carries signals between the other services and to browsers. It runs errands and owns none of the work: no tables, no rules about teams. (Named `cron-runner` until December 2026.)
+[Court Vision](https://github.com/court-vision)'s orchestration repo: it decides when work runs and in what order, and carries signals between the other services, to browsers and to people. It runs errands and owns none of the work: no tables, no rules about teams. (Named `cron-runner` until December 2026.)
 
-Four Railway services build from here. Each runs one binary, and the binary, its folder, its Dockerfile and its Railway service share a name:
+Five Railway services build from here. Each runs one binary, and the binary, its folder, its Dockerfile and its Railway service share a name:
 
 | Service | Folder | Dockerfile | What it does |
 |---|---|---|---|
 | `clock` | `cmd/clock` | `Dockerfile.clock` | The clocks for outside sources and the events listener: starts every scheduled and event job. Most of this README. |
 | `live-wire` | `cmd/live-wire` | `Dockerfile.live-wire` | Streams live stats and plays to open browsers. See **The live wire**. |
 | `flows` | `cmd/flows` | `Dockerfile.flows` | The durable flows Restate runs: a team's pickups, lanes and asks, the game nights, and the outside sources with what follows from them. See **Durable flows on Restate**. |
+| `notifier` | `cmd/notifier` | `Dockerfile.notifier` | Sends a push or an email to a user, for any service that asks. See **The notifier**. |
 | `restate` | `restate` | `Dockerfile.restate` | Restate's server: the pinned image, its settings and its key maker. |
 
 `clock` is a small, always-on Go service that triggers the scheduled data pipelines. It runs an in-process cron scheduler, and on each tick fires one authenticated `POST` at a `data-platform` pipeline endpoint, then reports the outcome back to the data-platform so the ops dashboard can show it.
@@ -36,6 +37,7 @@ A call should be one that has work (James, 2026-12-13: "there should be no conce
 - **Go 1.25**, standard library `net/http`
 - [`gocron/v2`](https://github.com/go-co-op/gocron) — in-process cron scheduler (robfig/cron syntax)
 - [`zerolog`](https://github.com/rs/zerolog) — structured JSON logging
+- [`huma`](https://huma.rocks) and [`webpush-go`](https://github.com/SherClockHolmes/webpush-go): the notifier's contract and its pushes
 - Built as static binaries (`CGO_ENABLED=0`), one per service, into `FROM scratch` images (Restate's is its own pinned image)
 
 ## Directory structure
@@ -45,6 +47,7 @@ gofer/
 ├── cmd/
 │   ├── clock/main.go          # Loads config, builds client + reporter, registers jobs, starts scheduler + HTTP server
 │   ├── live-wire/main.go      # The live wire's server
+│   ├── notifier/main.go       # The notification service, and its contract (`notifier contract`)
 │   └── flows/main.go          # The flows service: serves the flows to Restate and registers them with it
 ├── restate/
 │   ├── entrypoint.sh          # Restate's startup: its request identity key, then the server
@@ -62,11 +65,13 @@ gofer/
 │   ├── reporter/reporter.go   # Async POST of each run's outcome to /v1/internal/cron/job-runs (one retry)
 │   ├── server/server.go       # GET /health (Railway healthcheck, version) and GET /status
 │   ├── ingress/               # Sends signed messages to the flows' objects: the client, and what the clock says of the night
+│   ├── notify/                # The notification service: its contract, the sender, push, email, the database and its user (role.sql)
 │   ├── wire/                  # The live wire: sheet diffs, topics, the stream hub and server, and the clock's forwarder
 │   ├── flows/                 # The durable flows Restate runs (pickups, stream lanes, asks, game nights, outside sources, leagues, settings), their steps' clients, registration
 │   └── logger/logger.go       # zerolog setup (JSON or console)
 ├── Dockerfile.clock           # One per service (Railway: RAILWAY_DOCKERFILE_PATH)
 ├── Dockerfile.live-wire
+├── Dockerfile.notifier
 ├── Dockerfile.flows
 ├── Dockerfile.restate
 ├── .env.example               # The clock's local defaults; copy to .env
@@ -384,6 +389,41 @@ plus `retry: 2000` when it opens, a `: ping` comment every 20 s, and an end afte
 The wire also serves `GET /health` and `GET /status` (streams, sheets taken, the held sheet), and logs one `wire_published` line per sheet (`kind`, what changed, `finals`, `streams`, `bytes`, `lag_ms` from the sheet's newest write to its arrival) and one `wire_plays_published` per batch of plays (`changes`, `plays`, `sent`, `bytes`). The clock logs `live_wire_forward_failed` when a sheet or the plays (`what`) do not get through, and `live_wire_answer_unread` when an answer can't be read.
 
 Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.live-wire`, `LIVE_WIRE_TOKEN` set, a public domain; on the clock's service, `LIVE_WIRE_URL` (the wire's private URL, `http://<service>.railway.internal:<port>`) and `LIVE_WIRE_TOKEN` (a reference to the wire's). Run it locally with `LIVE_WIRE_TOKEN=dev go run ./cmd/live-wire`.
+
+## The notifier
+
+`cmd/notifier` sends one notification to one user, for any service that asks, in any language. It is the sending half of cv-core's Python alert sender: it knows how to reach someone, and what an alert says stays with the service that knows what happened. The users' own alerts still go through cv-core, and move here one kind at a time.
+
+```
+ a service that has something to say
+     │  POST /v1/send (Authorization: Bearer NOTIFIER_TOKEN)
+     ▼
+ notifier ── the user's address, picks and devices ──► Postgres (a user that can touch nothing else)
+     ├── push ──► Apple, Google, Mozilla, Microsoft ──► the phone
+     └── email ─► Resend
+```
+
+- **The call** is `Notification` in, `Sent` out, in [`internal/notify/contract.go`](internal/notify/contract.go) and nowhere else. `go run ./cmd/notifier contract` prints the OpenAPI document that [Huma](https://huma.rocks) makes of those types, and CI publishes it to typestry as `notifier`, which writes the callers' types. Huma stays at v2.39 while the images build with Go 1.25: v2.40 needs 1.26.
+- **How it goes** is `by`: `push`, `email`, `both`, or `pick`, the user's own choice for that `kind` of alert (the team's, else the account's, else the account's one choice for them all, else email). Switched off, nothing goes and the answer says so.
+- **A push that no device takes goes by email**, so nothing is lost for want of a phone. By `both`, an email that fails is a failure whatever the push did.
+- **Asked again, it arrives once.** The service remembers each `key` for a day, in memory, and what of it went: a second ask gets what is missing. After a restart Resend still refuses a second email under the key, and a push replaces the first by its tag.
+- **It never tries again by itself.** `502` (nothing could go out, or by `both` the email couldn't) and `503` (the user can't be looked up) are worth asking again with the same key. A `4xx` isn't.
+- **With Postgres down** it still reaches the owners (`OPS_ALERT_USER_IDS`): it keeps their address and devices, read as it starts and again on each send to them.
+- **A device that is gone** (`404` or `410`) has its row deleted, and so has one whose endpoint isn't one of the browser vendors' push services, which is never posted to. Other failures are counted on the row.
+- **No address and no endpoint is logged**, nor in an error it answers.
+
+| Notifier variable | Default | Description |
+|---|---|---|
+| `NOTIFIER_TOKEN` | required | What a caller shows. |
+| `DATABASE_URL` | required | The shared database, as the user that [`internal/notify/role.sql`](internal/notify/role.sql) makes. It connects for each send and keeps nothing open. |
+| `RESEND_API_KEY` | required | Without it an email can't go, so the service doesn't start. |
+| `VAPID_PRIVATE_KEY` | required | The push key the devices subscribed with: the backend's. |
+| `OPS_ALERT_USER_IDS` | none | The owners, comma separated. |
+| `NOTIFICATION_FROM_EMAIL` | `alerts@courtvision.dev` | |
+| `VAPID_SUBJECT` | `https://www.courtvision.dev` | Whom a push service may write to about the pushes. |
+| `PORT` | `8084` | Railway injects it. |
+
+Railway: a service from this repo with `RAILWAY_DOCKERFILE_PATH=Dockerfile.notifier`, the variables above, health check `/health` and a public domain, so that an outside monitor can ask `/health` too. Callers use the private one. Give it 40 seconds to drain, so a deploy doesn't cut off a send. Tests: `go test ./internal/notify/` plays the push services and Resend itself. `NOTIFIER_TEST_DATABASE_URL`, a superuser on a throwaway Postgres, adds the queries, run as the user that `role.sql` makes.
 
 ## Durable flows on Restate
 
